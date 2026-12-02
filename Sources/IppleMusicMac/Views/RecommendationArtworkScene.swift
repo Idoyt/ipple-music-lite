@@ -88,10 +88,12 @@ struct RecommendationArtworkScene: View {
                                 progress: previous == nil ? 1 : progress, role: .promotedCard, backward: movesBackward))
                 }
                 .frame(width: 140, height: 122)
-                .shadow(color: .black.opacity(0.24), radius: 10, y: 5)
             }.padding(20)
         }
         .frame(width: width, height: height).clipped()
+        // Flatten the ~15 artwork/gradient/card sublayers into one opaque Metal texture so
+        // scrolling composites 1 texture per card instead of 15+ blended layers.
+        .drawingGroup(opaque: true)
         .accessibilityHidden(true)
         .onAppear { accept(snapshot) }
         .onChange(of: snapshot?.identity) { _, _ in accept(snapshot) }
@@ -207,12 +209,9 @@ struct RecommendationArtworkScene: View {
 
 private struct RecommendationCoverGlass: ViewModifier {
     func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
-        if #available(macOS 26.0, *) {
-            content.glassEffect(.clear, in: shape)
-        } else {
-            content.background(.ultraThinMaterial, in: shape)
-        }
+        // Lightweight translucent base instead of 4 live scrolling Liquid Glass backdrop layers
+        // behind 94%-opaque album covers, preserving 120Hz ProMotion scrolling.
+        content.background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 }
 

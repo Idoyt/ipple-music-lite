@@ -42,6 +42,7 @@ public final class PlaybackController {
     // Transport controls reflect the action they will perform, never buffering/preload state.
     var showsPauseControl: Bool { wantsToPlay || isPlaying }
     public private(set) var position: Double = 0
+    public private(set) var progressDisplayPosition: Double = 0
     private var lyricSeekRevision: UInt64 = 0
     public private(set) var duration: Double = 0
     public private(set) var canSeek = false
@@ -108,6 +109,8 @@ public final class PlaybackController {
     @ObservationIgnored private var restoringSession = false
     @ObservationIgnored private var hasSessionState = false
     @ObservationIgnored private var lastSessionWrite = Date.distantPast
+    @ObservationIgnored private var lastSavedSessionPosition: Double = -1
+    @ObservationIgnored private var lastSavedSessionKey: UUID?
     @ObservationIgnored private var queueRevision: UInt64 = 0
     @ObservationIgnored private let resources = PlayerResources()
     @ObservationIgnored private var generation: UInt64 = 0
@@ -129,6 +132,7 @@ public final class PlaybackController {
     @ObservationIgnored private var preloadRequestID = UUID()
     private var preloadKey: UUID?
     @ObservationIgnored private var lastPreloadAttempt = Date.distantPast
+    @ObservationIgnored var onHistoryRecorded: ((PlayHistoryRecord, LibraryTrack, String?) -> Void)?
     @ObservationIgnored private var historyTask: Task<Void, Never>?
     @ObservationIgnored private var historyKey = UUID().uuidString
     @ObservationIgnored private var historyRecorded = false
@@ -172,7 +176,7 @@ public final class PlaybackController {
             clearCurrentMedia(cacheInterruption: false)
             currentTrack = nil
             currentKey = nil
-            position = 0
+            setPosition(0)
             duration = 0
             replaceQueue([])
         }
@@ -224,7 +228,11 @@ public final class PlaybackController {
         let client = client
         let duration = duration
         let token = mediaCache.token()
-        audioCacheTask = Task {
+        audioCacheTask = Task(priority: .utility) {
+            // Let AVPlayer finish its initial stream handshake & forward-buffer burst before
+            // downloading the disk prefix segment over the shared connection pool.
+            do { try await Task.sleep(for: .milliseconds(1_500)) } catch { return }
+            guard !Task.isCancelled else { return }
             await client.cacheAudioSegment(
                 resource, cache: mediaCache, namespace: namespace,
                 slot: .prefix, position: 0, duration: duration, token: token)
@@ -512,7 +520,7 @@ public final class PlaybackController {
             clearCurrentMedia()
             currentTrack = nil
             currentKey = nil
-            position = 0
+            setPosition(0)
             duration = 0
             if !queue.isEmpty {
                 let nextIndex = min(index, queue.count - 1)
@@ -550,7 +558,7 @@ public final class PlaybackController {
         radioControlRevision &+= 1
         wantsToPlay = false
         resources.player.pause()
-        position = lyricPlaybackPosition()
+        setPosition(lyricPlaybackPosition())
         cacheInterruptedSong()
         cancelPreload()
         if qqQueueRequest?.startIndex != nil { cancelQQQueue() }
@@ -711,7 +719,7 @@ public final class PlaybackController {
         ) { [weak self] completed in
             Task { @MainActor [weak self] in
                 guard let self, completed, self.generation == expected else { return }
-                self.position = target
+                self.setPosition(target)
                 self.lyricSeekRevision &+= 1
                 self.saveSession()
                 self.updateNowPlaying()
@@ -742,7 +750,7 @@ public final class PlaybackController {
         nextTrackKey = saved.nextTrackKey
         currentTrack = currentQueueIndex.map { queue[$0] }
         duration = currentTrack == nil ? 0 : saved.duration
-        position = currentTrack == nil ? 0 : duration > 0 ? min(saved.position, duration) : saved.position
+        setPosition(currentTrack == nil ? 0 : duration > 0 ? min(saved.position, duration) : saved.position)
         navigation = saved.navigation
         navigationIndex = saved.navigationIndex
         visited = saved.visited
@@ -785,11 +793,13 @@ public final class PlaybackController {
             continuation: continuation, radio: radioOrigin, quality: preferredQuality, nextTrackKey: nextTrackKey)
         sessionStore.save(saved, scope: scope)
         lastSessionWrite = Date()
+        lastSavedSessionPosition = max(position, 0)
+        lastSavedSessionKey = currentKey
     }
 
     /// Called before normal application termination; all earlier ordered writes finish before returning.
     public func flushSession() {
-        position = lyricPlaybackPosition()
+        setPosition(lyricPlaybackPosition())
         saveSession()
         sessionStore?.flush()
     }
@@ -825,7 +835,7 @@ public final class PlaybackController {
         navigation = []
         navigationIndex = -1
         visited = []
-        position = 0
+        setPosition(0)
         duration = 0
         error = nil
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
@@ -858,7 +868,9 @@ public final class PlaybackController {
     }
 
     private func loadQQQueue(id: UUID) async {
+        var needsSessionSave = false
         defer {
+            if needsSessionSave { saveSession() }
             if qqQueueRequest?.id == id || qqQueueRequest == nil {
                 qqQueueTask = nil
                 isLoadingQQQueue = false
@@ -899,6 +911,7 @@ public final class PlaybackController {
                     isPreparingQQQueue = false
                     await play(at: 0)
                     guard qqQueueRequest?.id == id else { return }
+                    await Task.yield()
                     continue
                 }
                 let page = try await client.prepareQQPlaybackPage(
@@ -919,7 +932,8 @@ public final class PlaybackController {
                 qqQueueRequest = request
                 guard qqQueueRequest?.id == id else { return }
                 if !request.cursor.hasMore { qqQueueRequest = nil }
-                saveSession()
+                needsSessionSave = true
+                await Task.yield()
             }
         } catch {
             guard !Task.isCancelled, qqQueueRequest?.id == id else { return }
@@ -960,11 +974,14 @@ public final class PlaybackController {
             ordered.append(entry)
             ordered.append(contentsOf: insertedAfter[offset] ?? [])
         }
+        let hadMultiple = queue.count > 1
         queueRevision &+= 1
         queueSourceOffsets = ordered.map(\.offset)
         queue = ordered.map(\.track)
         queueKeys = ordered.map(\.key)
-        updateNowPlaying()
+        if hadMultiple != (queue.count > 1) {
+            updateNowPlaying()
+        }
         schedulePreload()
     }
 
@@ -1176,7 +1193,7 @@ public final class PlaybackController {
                 navigationIndex = navigation.count - 1
             }
         }
-        position = max(startAt, 0)
+        setPosition(startAt)
         duration = max(Double(track.durationMS) / 1_000, 0)
         error = nil
         isLoading = true
@@ -1360,7 +1377,7 @@ public final class PlaybackController {
 
     private func installPlayerObservers() {
         resources.timeObserver = resources.player.addPeriodicTimeObserver(
-            forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main
+            forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in self?.tick() }
         }
@@ -1382,7 +1399,7 @@ public final class PlaybackController {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.generation == expected else { return }
-                self.position = self.duration
+                self.setPosition(self.duration)
                 if self.nextTrackKey == nil, !self.isPersonalRadio, self.playbackMode == .repeatOne,
                     let index = self.currentQueueIndex
                 {
@@ -1422,14 +1439,14 @@ public final class PlaybackController {
                             guard let self, self.generation == expected else { return }
                             self.restoringSeek = false
                             if completed {
-                                self.position = min(target, self.duration)
+                                self.setPosition(min(target, self.duration))
                                 self.lyricSeekRevision &+= 1
                                 self.startOrPrebufferCurrentTrack()
                             }
                         }
                     }
                 } else {
-                    position = 0
+                    setPosition(0)
                     playbackNotice = "此音源暂不支持从指定位置恢复，将从头播放。"
                     saveSession()
                     startOrPrebufferCurrentTrack()
@@ -1463,7 +1480,7 @@ public final class PlaybackController {
         if isPlaying != playing { isPlaying = playing }
         if isLoading != loading { isLoading = loading }
         if wasPlaying, resources.player.timeControlStatus == .paused {
-            position = lyricPlaybackPosition()
+            setPosition(lyricPlaybackPosition())
             cacheInterruptedSong()
             saveSession()
         }
@@ -1473,18 +1490,41 @@ public final class PlaybackController {
             cacheCurrentSong()
         }
         // The system advances elapsed time from playback rate; republishing the full dictionary each tick
-        // does unnecessary IPC and also invalidates command/Control Centre observers four times per second.
+        // does unnecessary IPC and also invalidates command/Control Centre observers on every tick.
         if changed { updateNowPlaying() }
+    }
+
+    private func setPosition(_ value: Double, forceDisplay: Bool = true) {
+        let clamped = value.isFinite ? max(value, 0) : 0
+        if abs(position - clamped) >= 0.001 || (clamped == 0 && position != 0) {
+            position = clamped
+        }
+        if forceDisplay {
+            if abs(progressDisplayPosition - clamped) >= 0.001 || (clamped == 0 && progressDisplayPosition != 0) {
+                progressDisplayPosition = clamped
+            }
+        } else {
+            let minStep = max(0.5, duration / 280)
+            if Int(clamped) != Int(progressDisplayPosition) || abs(clamped - progressDisplayPosition) >= minStep {
+                progressDisplayPosition = clamped
+            }
+        }
     }
 
     private func tick() {
         schedulePreload()
         guard resources.player.currentItem != nil else { return }
         let seconds = resources.player.currentTime().seconds
-        if seconds.isFinite, pendingSeek == nil, !restoringSeek { position = max(seconds, 0) }
+        if seconds.isFinite, pendingSeek == nil, !restoringSeek {
+            setPosition(seconds, forceDisplay: false)
+        }
         refreshDuration()
         updatePlayerState()
-        if Date().timeIntervalSince(lastSessionWrite) >= 5 { saveSession() }
+        if Date().timeIntervalSince(lastSessionWrite) >= 5,
+           abs(position - lastSavedSessionPosition) >= 1.0 || currentKey != lastSavedSessionKey
+        {
+            saveSession()
+        }
         if isPlaying, position > 0.1 { recordHistoryIfNeeded() }
     }
 
@@ -1502,6 +1542,7 @@ public final class PlaybackController {
         else { return }
         let expected = generation
         let key = historyKey
+        let owner = sessionScope?.accountID
         if historyPositionMS == nil { historyPositionMS = milliseconds(position) }
         let positionMS = historyPositionMS ?? 0
         lastHistoryAttempt = Date()
@@ -1509,7 +1550,8 @@ public final class PlaybackController {
             guard let self else { return }
             defer { if self.generation == expected { self.historyTask = nil } }
             do {
-                _ = try await self.client.addHistory(trackID: track.id, positionMS: positionMS, idempotencyKey: key)
+                let record = try await self.client.addHistory(trackID: track.id, positionMS: positionMS, idempotencyKey: key)
+                self.onHistoryRecorded?(record, track, owner)
                 guard self.generation == expected, !Task.isCancelled else { return }
                 self.historyRecorded = true
             } catch {
@@ -1522,7 +1564,7 @@ public final class PlaybackController {
         cancelPreload()
         wantsToPlay = false
         resources.player.pause()
-        position = lyricPlaybackPosition()
+        setPosition(lyricPlaybackPosition())
         isPlaying = false
         isLoading = false
         saveSession()

@@ -18,19 +18,39 @@ final class AppStore {
     let player: PlaybackController
     let mediaCache: MediaDiskCache
     private let recommendationCache = RecommendationCache()
+    @ObservationIgnored var discoveryScrollOffset: CGFloat = 0
     var settings = AppSettings.load()
     var user: User?
     var selection: NavigationPage? = .library
-    var tracks: [LibraryTrack] = []
+    var tracks: [LibraryTrack] = [] { didSet { historyDataRevision &+= 1 } }
     var favorites: [LibraryTrack] = []
     var playlists: [LibraryPlaylist] = []
+    private(set) var qqCollections: QQFavoritesCollections?
     var sources: [SourceConnection] = [] {
         didSet {
+            let source = sources.first { $0.kind == "qq" && $0.enabled && $0.state == "active" && $0.ownerID == user?.id }
+            let previous = qqCollections?.source
+            if previous?.ownerID != source?.ownerID || previous?.id != source?.id || previous?.version != source?.version {
+                discoveryScrollOffset = 0
+                qqCollections?.cancelPendingRequests()
+                qqCollections = source.map { QQFavoritesCollections(client: api, source: $0) }
+            }
             player.updateCacheSources(sources)
             recommendationCache.retainScopes(Set(sources.compactMap { try? recommendationScope($0) }))
         }
     }
-    var history: [PlayHistoryRecord] = []
+    var history: [PlayHistoryRecord] = [] { didSet { historyDataRevision &+= 1 } }
+    private var historyDataRevision = 0
+    @ObservationIgnored private var historyPresentation: (revision: Int, source: String?, list: HistoryListData)?
+
+    func historyList(sourceID: String?) -> HistoryListData {
+        if let cached = historyPresentation, cached.revision == historyDataRevision, cached.source == sourceID {
+            return cached.list
+        }
+        let list = HistoryListData(rows: HistoryTrackRow.load(from: self, sourceID: sourceID))
+        historyPresentation = (historyDataRevision, sourceID, list)
+        return list
+    }
     var activePlaylist: LibraryPlaylist?
     var query = ""
     var isLoading = false
@@ -55,12 +75,12 @@ final class AppStore {
     private var favoriteRequests = Set<String>()
     private var favoriteAdditions = Set<String>()
     private var qqFavoriteStates: [String: Bool] = [:]
-    private(set) var qqFavoriteRevisions: [String: Int] = [:]
     @ObservationIgnored private var recommendationPlaybackID = UUID()
     @ObservationIgnored private var recommendationImportTask: Task<[LibraryTrack], Error>?
     @ObservationIgnored private var playlistRequest = UUID()
     @ObservationIgnored private var lyricTimelines: [String: LyricsTimeline] = [:]
     @ObservationIgnored private var lyricTimelineTasks: [String: Task<LyricsTimeline, Error>] = [:]
+    @ObservationIgnored private var playbackPrepareTask: Task<Void, Never>?
 
     init(
         api: MusicAPIClient = LocalQQRuntime.client(),
@@ -72,6 +92,14 @@ final class AppStore {
             client: api,
             sessionDirectory: CommandLine.arguments.contains("--smoke-test")
                 ? nil : AppSettings.playbackSessionDirectory, mediaCache: mediaCache)
+        player.onHistoryRecorded = { [weak self] record, track, owner in
+            guard let self, let owner, self.user?.id == owner else { return }
+            if !self.tracks.contains(where: { $0.id == track.id }) { self.tracks.append(track) }
+            guard !self.history.contains(where: { $0.id == record.id }) else { return }
+            self.history.insert(record, at: 0)
+            if self.history.count > 5_000 { self.history.removeLast(self.history.count - 5_000) }
+            self.contentRevision += 1
+        }
         settings.serverURL = MusicAPIClient.localOrigin.absoluteString
     }
 
@@ -171,11 +199,11 @@ final class AppStore {
             settings.serverURL, user?.id ?? "anonymous", sourceID, String(sourceVersion), trackID, "lyrics-v1",
         ]
         let api = api
-        let data = try await mediaCache.data(kind: .lyrics, namespace: namespace) {
-            try MusicJSON.encoder().encode(try await api.sourceLyrics(id: sourceID, resourceID: trackID))
+        let lyric = try await mediaCache.lyrics(namespace: namespace) {
+            try await api.sourceLyrics(id: sourceID, resourceID: trackID)
         }
         try check(ticket)
-        return try MusicJSON.decoder().decode(SourceLyrics.self, from: data)
+        return lyric
     }
 
     /// The menu bar and detail page share both parsed timelines and in-flight requests.
@@ -192,7 +220,11 @@ final class AppStore {
             let result = try await sourceLyrics(sourceID: sourceID, trackID: trackID)
             try check(ticket)
             guard cacheToken == mediaCache.token() else { throw CancellationError() }
-            let timeline = LyricsTimeline(lrc: result.text, translation: result.translation, lines: result.lines)
+            let timeline = await Task.detached(priority: .userInitiated) {
+                LyricsTimeline(lrc: result.text, translation: result.translation, lines: result.lines)
+            }.value
+            try check(ticket)
+            guard cacheToken == mediaCache.token() else { throw CancellationError() }
             if !timeline.plainText.isEmpty || !timeline.sungCues.isEmpty {
                 // Keep this small independently of the shared disk cache.
                 if lyricTimelines.count >= 8 { lyricTimelines.removeAll(keepingCapacity: true) }
@@ -285,7 +317,14 @@ final class AppStore {
         let playbackRevision = player.playbackRevision
         await player.restoreLocalSession()
         guard current(ticket), player.playbackRevision == playbackRevision else { return }
-        await player.prepareCurrentTrack()
+        // Defer AVFoundation/CoreMedia warm-up past the initial home-screen layout burst.
+        // Manual play triggers immediate loading and makes this deferred prepare a no-op.
+        playbackPrepareTask?.cancel()
+        playbackPrepareTask = Task(priority: .utility) { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(1_200)) } catch { return }
+            guard let self, current(ticket), player.playbackRevision == playbackRevision else { return }
+            await player.prepareCurrentTrack()
+        }
     }
 
     func restoreSessionOnStartup(retry: Bool = false) async {
@@ -405,6 +444,8 @@ final class AppStore {
         authenticationTask?.cancel()
         authenticationTask = nil
         authenticationID = nil
+        playbackPrepareTask?.cancel()
+        playbackPrepareTask = nil
         loadingTask?.cancel()
         loadingTask = nil
         loadingID = nil
@@ -416,7 +457,6 @@ final class AppStore {
         favoriteRequests.removeAll()
         favoriteAdditions.removeAll()
         qqFavoriteStates.removeAll()
-        qqFavoriteRevisions.removeAll()
         reloadRequested = false
         isLoading = false
         isSigningIn = false
@@ -430,6 +470,7 @@ final class AppStore {
         playlists = []
         sources = []
         history = []
+        historyPresentation = nil
         activePlaylist = nil
         cursor = nil
         selection = .library
@@ -715,7 +756,7 @@ final class AppStore {
                     result.liked[binding.sourceTrackID] == !liked
                 else { throw MusicAPIError(status: 409, code: "VERSION_CONFLICT") }
                 qqFavoriteStates[key] = !liked
-                qqFavoriteRevisions[binding.sourceConnectionID, default: 0] += 1
+                await updateFavoriteCollection(track, binding: binding, liked: !liked, ticket: ticket)
             } catch {
                 // 超时可能发生在 QQ 已写入之后；重新读取真实状态，不用本地乐观值冒充成功。
                 if current(ticket),
@@ -723,15 +764,26 @@ final class AppStore {
                         ticket,
                         {
                             try await api.qqFavoriteState(
-                                sourceID: binding.sourceConnectionID, ids: [binding.sourceTrackID])
+                                sourceID: binding.sourceConnectionID, ids: [binding.sourceTrackID], reconcilingWrite: true)
                         }), key == qqFavoriteKey(binding), let value = actual.liked[binding.sourceTrackID]
                 {
                     qqFavoriteStates[key] = value
-                    if value != liked { qqFavoriteRevisions[binding.sourceConnectionID, default: 0] += 1 }
+                    if value != liked { await updateFavoriteCollection(track, binding: binding, liked: value, ticket: ticket) }
                 }
                 throw error
             }
         }
+    }
+
+    private func updateFavoriteCollection(_ track: LibraryTrack, binding: LibraryBinding, liked: Bool, ticket: Int) async {
+        guard let collections = qqCollections, collections.source.id == binding.sourceConnectionID else { return }
+        // Imported tracks normally have their original cover and availability in the local catalog.
+        let id = binding.sourceTrackID
+        let metadata = liked ? try? await api.sourceTrack(id: binding.sourceConnectionID, resourceID: id) : nil
+        guard current(ticket), collections === qqCollections else { return }
+        let row = metadata ?? SourceTrack(id: id, title: track.title, artists: track.artists,
+                                          album: track.album, durationMS: track.durationMS)
+        collections.songs.applyFavorite(row, liked: liked)
     }
 
     func createPlaylist(name: String, description: String = "") async {
@@ -799,14 +851,14 @@ final class AppStore {
         }
     }
 
-    func playRecommendations(_ recommendations: [SourceTrack], from source: SourceConnection) async {
-        guard !recommendations.isEmpty, source.ownerID == user?.id else { return }
+    func playSourceTracks(_ queue: [SourceTrack], from source: SourceConnection, startingAt index: Int = 0) async {
+        guard queue.indices.contains(index), source.ownerID == user?.id else { return }
         let ticket = generation
         let requestID = UUID()
         recommendationImportTask?.cancel()
         recommendationPlaybackID = requestID
         let api = api
-        let importTask = Task { try await api.importSourceQueue(sourceID: source.id, tracks: recommendations) }
+        let importTask = Task { try await api.importSourceQueue(sourceID: source.id, tracks: queue) }
         recommendationImportTask = importTask
         defer {
             if recommendationPlaybackID == requestID { recommendationImportTask = nil }
@@ -831,7 +883,7 @@ final class AppStore {
             let ids = Set(imported.map(\.id))
             tracks.removeAll { ids.contains($0.id) }
             tracks.append(contentsOf: imported)
-            if let first = imported.first { await player.play(first, inQueue: imported) }
+            if imported.indices.contains(index) { await player.play(imported[index], inQueue: imported) }
         }
     }
 
@@ -846,13 +898,25 @@ final class AppStore {
         return [settings.serverURL, account, source.id, String(source.version)].joined(separator: "\u{1f}")
     }
 
-    func recommendationPreview(from source: SourceConnection, mode: DiscoveryMode) async throws -> SourceDiscovery {
+    func discoveryPage(from source: SourceConnection, mode: DiscoveryMode) -> SourceDiscovery? {
+        guard let scope = try? recommendationScope(source) else { return nil }
+        return recommendationCache.displayedPage(sourceID: source.id, scope: scope, mode: mode)
+    }
+
+    func refreshDiscovery(from source: SourceConnection, mode: DiscoveryMode, force: Bool = false) async throws {
         let ticket = generation
         let scope = try recommendationScope(source)
-        let result = try await recommendationCache.preview(client: api, sourceID: source.id, scope: scope, mode: mode)
+        try await recommendationCache.refreshHome(client: api, source: source, scope: scope, mode: mode, force: force)
         try check(ticket)
         guard try recommendationScope(source) == scope else { throw CancellationError() }
-        return result
+    }
+
+    func loadMoreRecommendedPlaylists(from source: SourceConnection) async throws {
+        let ticket = generation
+        let scope = try recommendationScope(source)
+        try await recommendationCache.loadMorePlaylists(client: api, source: source, scope: scope)
+        try check(ticket)
+        guard try recommendationScope(source) == scope else { throw CancellationError() }
     }
 
     func dailyRecommendations(from source: SourceConnection) async throws -> SourceDiscovery {

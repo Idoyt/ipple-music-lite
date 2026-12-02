@@ -13,7 +13,11 @@ private final class LocalQQTestCredentials: SessionCredentialStore, @unchecked S
 private actor LocalQQFixture: QQMusicAPITransport {
     var requests: [QQMusicAPIRequest] = []
     var liked = false
+    var likedAlbum = false
+    var likedPlaylist = false
     var offline = false
+    private var homeTitle = "First list"
+    func setHomeTitle(_ title: String) { homeTitle = title }
     private var heldPath: String?
     private var heldResponse: CheckedContinuation<Void, Never>?
     private var holdWaiter: CheckedContinuation<Void, Never>?
@@ -48,6 +52,17 @@ private actor LocalQQFixture: QQMusicAPITransport {
                             "expires_at": .string("2030-01-01T00:00:00Z")])
         case "ipple/qq/session":
             return .object(["state": .string("connected"), "account_id": .string(id), "nickname": .string("Fixture")])
+        case "getRecommend":
+            let playlist: JSONValue = .object(["content_id": .string("123"), "title": .string(homeTitle)])
+            let chart: JSONValue = .object(["topId": .string("7"), "title": .string("Chart"), "period": .string("01")])
+            return .object([
+                "recomPlaylist": .object(["data": .object(["v_hot": .array([playlist])])]),
+                "new_song": .object(["data": .object(["songlist": .array([song("song1")])])]),
+                "new_album": .object(["data": .object(["albums": .array([.object(["mid": .string("album1")])])])]),
+                "toplist": .object(["data": .object(["group": .array([.object(["toplist": .array([chart])])])])]),
+            ])
+        case "getHotkey":
+            return .object(["data": .object(["hotkey": .array([.object(["k": .string("hot")])])])])
         case "getSongInfo":
             return .object(["response": .object(["code": .integer(0), "songinfo": .object(["data": .object(["track_info": song(request.query["songmid"] ?? "song1")])])])])
         case "ipple/qq/similar-songs":
@@ -76,6 +91,22 @@ private actor LocalQQFixture: QQMusicAPITransport {
             }
             return .object(["response": .object(["code": .integer(0), "comment": .object([
                 "commentlist": .array(comments), "commenttotal": .integer(23)])])])
+        case "getAlbumInfo":
+            let offset = Int(request.query["song_begin"] ?? "") ?? 0
+            let rows = offset == 0 ? [song("a"), song("b")] : [song("c")]
+            return .object(["code": .integer(0), "data": .object([
+                "mid": .string("albumMid"), "name": .string("A"), "singername": .string("B"),
+                "desc": .string(" One<br/>Two &amp; Three "), "song_begin": .integer(Int64(offset)),
+                "total_song_num": .integer(3), "list": .array(rows),
+            ])])
+        case "ipple/qq/playlist-favorite":
+            guard request.body?["playlist_id"].text == "8075" else { throw CancellationError() }
+            if case .bool(let value) = request.body?["enabled"] { likedPlaylist = value }
+            return .object(["liked": .bool(likedPlaylist)])
+        case "ipple/qq/album-favorite":
+            guard request.body?["album_id"].text == "albumMid" else { throw CancellationError() }
+            if case .bool(let value) = request.body?["enabled"] { likedAlbum = value }
+            return .object(["liked": .bool(likedAlbum)])
         case "ipple/qq/favorites":
             if request.body?["action"].text == "set" {
                 guard request.body?["track_id"].text == "song1" else { throw MusicAPIError(status: 400, code: "INVALID_INPUT") }
@@ -83,11 +114,31 @@ private actor LocalQQFixture: QQMusicAPITransport {
             }
             return .object(["liked": .object(["song1": .bool(liked)])])
         case "ipple/qq/library", "ipple/qq/recommendations":
+            if request.query["kind"] == "personalized_playlists" {
+                let page = Int(request.query["page"] ?? "1") ?? 1
+                let ids = page == 1 ? ["901", "902"] : page == 2 ? ["902", "903"] : ["901", "903"]
+                return .object(["items": .array(ids.map { .object([
+                    "id": .string($0), "title": .string(homeTitle), "subtitle": .string("For you"),
+                    "cover": .string("https://qpic.y.qq.com/personal.jpg"),
+                ]) }), "has_more": .bool(true), "next_page": .integer(Int64(page + 1))])
+            }
             let offset = Int(request.query["offset"] ?? "0") ?? 0
             let limit = Int(request.query["limit"] ?? "50") ?? 50
             let end = min(30, offset + limit)
             let tracks = offset < end ? (offset..<end).map { song("song\($0 + 1)") } : []
             var value: [String: JSONValue] = ["items": .array(tracks), "total": .integer(30), "has_more": .bool(end < 30)]
+            if request.query["kind"] == "playlists" {
+                value = ["items": .array([.object(["tid": .string("8075"), "dirName": .string("List"),
+                                                   "dirDesc": .string("Short preview")])]),
+                         "total": .integer(1), "has_more": .bool(false)]
+            }
+            if request.query["kind"] == "playlist" {
+                value["playlist"] = .object(["title": .string("List"), "desc": .string(" First<br/>Second &amp; third ")])
+            }
+            if request.query["kind"] == "favorites" {
+                value["playlist"] = .object(["picurl": .string("https://p.qpic.cn/playlist-cover.jpg")])
+            }
+            if request.query["kind"] == "guess_like" { value["has_more"] = .bool(false) }
             if request.query["kind"] == "daily" { value["date_key"] = .string(QQRecommendationDay.key()) }
             return .object(value)
         case "getLyric":
@@ -192,6 +243,206 @@ final class LocalQQMusicTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent("accounts/" + secondKey).path))
     }
 
+    func testDiscoveryRestoresHomeCardsAndHotwordsWithoutRefetching() async throws {
+        let root = try directory(), fixture = LocalQQFixture(), credentials = LocalQQTestCredentials()
+        let api = client(root, fixture, credentials)
+        try await login(api)
+        let source = try await api.getSource(id: "qq")
+        let cache = RecommendationCache()
+        let modes: [DiscoveryMode] = [.recommendations, .personalizedPlaylists, .guessLike, .daily, .hotwords]
+        for mode in modes { try await cache.refreshHome(client: api, source: source, scope: "a", mode: mode) }
+        let home = try XCTUnwrap(cache.displayedPage(sourceID: "qq", scope: "a", mode: .recommendations))
+        XCTAssertEqual(home.playlists.map(\.title), ["First list"])
+        XCTAssertEqual(home.charts.map(\.id), ["7"])
+        XCTAssertEqual(home.albums.map(\.id), ["album1"])
+        XCTAssertEqual(home.tracks.map(\.id), ["song1"])
+        let restored = client(root, fixture, credentials), next = RecommendationCache()
+        _ = try await restored.restoreSession()
+        await fixture.setOffline(true)
+        let before = await fixture.requests.count
+        for mode in modes {
+            try await next.refreshHome(client: restored, source: source, scope: "a", mode: mode)
+            try await next.refreshHome(client: restored, source: source, scope: "a", mode: mode)
+            XCTAssertEqual(next.displayedPage(sourceID: "qq", scope: "a", mode: mode),
+                           cache.displayedPage(sourceID: "qq", scope: "a", mode: mode))
+        }
+        let after = await fixture.requests.count
+        XCTAssertEqual(after, before)
+        XCTAssertEqual(next.takeRadioPreview(sourceID: "qq", scope: "a")?.tracks.count, 3)
+        await fixture.setOffline(false)
+        _ = try await restored.discoverSource(id: "qq", mode: .guessLike, limit: 20)
+        let radio = await fixture.requests.filter { $0.query["kind"] == "guess_like" }
+        XCTAssertEqual(radio.map { $0.query["limit"] }, ["3", "20"])
+        try await restored.logout()
+        try await login(restored, second: true)
+        let other = try await restored.getSource(id: "qq")
+        for mode in [DiscoveryMode.recommendations, .personalizedPlaylists, .guessLike, .hotwords] {
+            let wrongScope = await restored.cachedDiscovery(source: source, mode: mode)
+            let otherCache = await restored.cachedDiscovery(source: other, mode: mode)
+            XCTAssertNil(wrongScope)
+            XCTAssertNil(otherCache)
+        }
+    }
+
+    func testStaleHomeStaysVisibleDuringOneRefreshAndSurvivesFailure() async throws {
+        let root = try directory(), fixture = LocalQQFixture(), credentials = LocalQQTestCredentials()
+        let api = client(root, fixture, credentials)
+        try await login(api)
+        let source = try await api.getSource(id: "qq")
+        _ = try await api.discoverSource(id: "qq", mode: .recommendations, limit: 12)
+        var now = Date().addingTimeInterval(600)
+        let cache = RecommendationCache(now: { now })
+        func displayedTitle() -> String? {
+            cache.displayedPage(sourceID: source.id, scope: "a", mode: .recommendations)?.playlists.first?.title
+        }
+        await fixture.setHomeTitle("Updated list")
+        await fixture.hold("getRecommend")
+        let first = Task { try await cache.refreshHome(client: api, source: source, scope: "a", mode: .recommendations) }
+        await fixture.waitUntilHeld()
+        XCTAssertEqual(displayedTitle(), "First list")
+        let second = Task { try await cache.refreshHome(client: api, source: source, scope: "a", mode: .recommendations) }
+        await Task.yield()
+        await fixture.release()
+        try await first.value
+        try await second.value
+        XCTAssertEqual(displayedTitle(), "Updated list")
+        let requests = await fixture.requests.filter { $0.path == "getRecommend" }
+        XCTAssertEqual(requests.count, 2)
+        let success = await api.cachedDiscovery(source: source, mode: .recommendations)
+        await fixture.setOffline(true)
+        now = now.addingTimeInterval(301)
+        try await cache.refreshHome(client: api, source: source, scope: "a", mode: .recommendations)
+        XCTAssertEqual(displayedTitle(), "Updated list")
+        let retained = await api.cachedDiscovery(source: source, mode: .recommendations)
+        XCTAssertEqual(retained?.checkedAt, success?.checkedAt)
+        try await cache.refreshHome(client: api, source: source, scope: "a", mode: .recommendations)
+        let offlineRequests = await fixture.requests.filter { $0.path == "getRecommend" }
+        XCTAssertEqual(offlineRequests.count, 3)
+    }
+
+    func testSigningOutDuringHomeRefreshDiscardsTheOldReply() async throws {
+        let root = try directory(), fixture = LocalQQFixture(), credentials = LocalQQTestCredentials()
+        let api = client(root, fixture, credentials)
+        try await login(api)
+        let source = try await api.getSource(id: "qq")
+        let cache = RecommendationCache()
+        await fixture.hold("getRecommend")
+        let loading = Task { try await cache.refreshHome(client: api, source: source, scope: "a", mode: .recommendations) }
+        await fixture.waitUntilHeld()
+        cache.clear()
+        try await api.logout()
+        try await login(api, second: true)
+        let other = try await api.getSource(id: "qq")
+        await fixture.release()
+        do {
+            try await loading.value
+            XCTFail("A discarded account request completed")
+        } catch is CancellationError {}
+        XCTAssertNil(cache.displayedPage(sourceID: "qq", scope: "a", mode: .recommendations))
+        let snapshot = await api.cachedDiscovery(source: other, mode: .recommendations)
+        XCTAssertNil(snapshot)
+    }
+
+    func testPersonalizedPlaylistsAppendDeduplicateAndPreserveTheDiskPreview() async throws {
+        let root = try directory(), fixture = LocalQQFixture(), credentials = LocalQQTestCredentials()
+        let api = client(root, fixture, credentials)
+        try await login(api)
+        let source = try await api.getSource(id: "qq")
+        let cache = RecommendationCache()
+        func shown() -> SourceDiscovery? { cache.displayedPage(sourceID: "qq", scope: "a", mode: .personalizedPlaylists) }
+        try await cache.refreshHome(client: api, source: source, scope: "a", mode: .personalizedPlaylists)
+        XCTAssertEqual(shown()?.playlists.map(\.id), ["901", "902"])
+        await fixture.hold("ipple/qq/recommendations")
+        let paging = Task { try await cache.loadMorePlaylists(client: api, source: source, scope: "a") }
+        await fixture.waitUntilHeld()
+        XCTAssertEqual(shown()?.playlists.map(\.id), ["901", "902"])
+        let joined = Task { try await cache.loadMorePlaylists(client: api, source: source, scope: "a") }
+        await Task.yield()
+        await fixture.release()
+        try await paging.value
+        try await joined.value
+        XCTAssertEqual(shown()?.playlists.map(\.id), ["901", "902", "903"])
+        XCTAssertEqual(shown()?.nextPage, 3)
+        let saved = await api.cachedDiscovery(source: source, mode: .personalizedPlaylists)
+        XCTAssertEqual(saved?.page.playlists.map(\.id), ["901", "902"])
+        XCTAssertEqual(saved?.page.nextPage, 2)
+        try await cache.loadMorePlaylists(client: api, source: source, scope: "a")
+        XCTAssertEqual(shown()?.hasMore, false)
+        XCTAssertNil(shown()?.nextPage)
+        let before = await fixture.requests.count
+        try await cache.loadMorePlaylists(client: api, source: source, scope: "a")
+        let after = await fixture.requests.count
+        XCTAssertEqual(after, before)
+        let pages = await fixture.requests.filter { $0.query["kind"] == "personalized_playlists" }.map { $0.query["page"] }
+        XCTAssertEqual(pages, ["1", "2", "3"])
+    }
+
+    func testPersonalizedSilentRefreshAndBatchChangeKeepContentOnFailure() async throws {
+        let root = try directory(), fixture = LocalQQFixture(), credentials = LocalQQTestCredentials()
+        let api = client(root, fixture, credentials)
+        try await login(api)
+        let source = try await api.getSource(id: "qq")
+        _ = try await api.discoverSource(id: "qq", mode: .personalizedPlaylists, limit: 12)
+        var now = Date().addingTimeInterval(600)
+        let cache = RecommendationCache(now: { now })
+        func shown() -> SourceDiscovery? { cache.displayedPage(sourceID: "qq", scope: "a", mode: .personalizedPlaylists) }
+        await fixture.setHomeTitle("New recommendations")
+        await fixture.hold("ipple/qq/recommendations")
+        let refresh = Task { try await cache.refreshHome(client: api, source: source, scope: "a", mode: .personalizedPlaylists) }
+        await fixture.waitUntilHeld()
+        XCTAssertEqual(shown()?.playlists.first?.title, "First list")
+        await fixture.release()
+        try await refresh.value
+        XCTAssertEqual(shown()?.playlists.first?.title, "New recommendations")
+        try await cache.loadMorePlaylists(client: api, source: source, scope: "a")
+        XCTAssertEqual(shown()?.playlists.count, 3)
+        await fixture.setHomeTitle("Background update")
+        now = now.addingTimeInterval(301)
+        try await cache.refreshHome(client: api, source: source, scope: "a", mode: .personalizedPlaylists)
+        XCTAssertEqual(shown()?.playlists.first?.title, "Background update")
+        XCTAssertEqual(shown()?.playlists.count, 3)
+        let saved = await api.cachedDiscovery(source: source, mode: .personalizedPlaylists)
+        let previous = shown()
+        await fixture.setOffline(true)
+        now = now.addingTimeInterval(301)
+        try await cache.refreshHome(client: api, source: source, scope: "a", mode: .personalizedPlaylists)
+        XCTAssertEqual(shown(), previous)
+        do {
+            try await cache.refreshHome(client: api, source: source, scope: "a", mode: .personalizedPlaylists, force: true)
+            XCTFail("An explicit failed batch change should report failure")
+        } catch {}
+        XCTAssertEqual(shown(), previous)
+        let retained = await api.cachedDiscovery(source: source, mode: .personalizedPlaylists)
+        XCTAssertEqual(retained?.checkedAt, saved?.checkedAt)
+        await fixture.setOffline(false)
+        await fixture.setHomeTitle("Changed batch")
+        try await cache.refreshHome(client: api, source: source, scope: "a", mode: .personalizedPlaylists, force: true)
+        XCTAssertEqual(shown()?.playlists.first?.title, "Changed batch")
+        XCTAssertEqual(shown()?.playlists.count, 2)
+        XCTAssertEqual(shown()?.nextPage, 2)
+    }
+
+    func testSigningOutDuringPersonalizedPaginationDiscardsTheOldAccount() async throws {
+        let root = try directory(), fixture = LocalQQFixture(), credentials = LocalQQTestCredentials()
+        let api = client(root, fixture, credentials)
+        try await login(api)
+        let source = try await api.getSource(id: "qq")
+        let cache = RecommendationCache()
+        try await cache.refreshHome(client: api, source: source, scope: "a", mode: .personalizedPlaylists)
+        await fixture.hold("ipple/qq/recommendations")
+        let loading = Task { try await cache.loadMorePlaylists(client: api, source: source, scope: "a") }
+        await fixture.waitUntilHeld()
+        cache.clear()
+        try await api.logout()
+        try await login(api, second: true)
+        let other = try await api.getSource(id: "qq")
+        await fixture.release()
+        do { try await loading.value; XCTFail("Old account page must be discarded") } catch is CancellationError {}
+        XCTAssertNil(cache.displayedPage(sourceID: "qq", scope: "a", mode: .personalizedPlaylists))
+        let snapshot = await api.cachedDiscovery(source: other, mode: .personalizedPlaylists)
+        XCTAssertNil(snapshot)
+    }
+
     func testDailyPagingCachesAcrossClientRestart() async throws {
         let root = try directory(), fixture = LocalQQFixture(), credentials = LocalQQTestCredentials()
         let api = client(root, fixture, credentials)
@@ -206,6 +457,115 @@ final class LocalQQMusicTests: XCTestCase {
         XCTAssertEqual(cached, daily)
         let after = await fixture.requests.filter { $0.path == "ipple/qq/recommendations" }
         XCTAssertEqual(after.count, 3)
+    }
+
+    func testAccountCollectionPreviewRestoresWithoutUpstreamRequest() async throws {
+        let root = try directory(), fixture = LocalQQFixture(), credentials = LocalQQTestCredentials()
+        let api = client(root, fixture, credentials)
+        try await login(api)
+        let source = try await api.getSource(id: "qq")
+        let page = try await api.qqLibrary(sourceID: "qq", kind: .favorites)
+        let playlists = try await api.qqLibrary(sourceID: "qq", kind: .playlists)
+        await fixture.setOffline(true)
+        let restored = client(root, fixture, credentials)
+        _ = try await restored.restoreSession()
+        let before = await fixture.requests.count
+        let songsPreview = await restored.cachedQQCollection(source: source, kind: .favorites)
+        let listPreview = await restored.cachedQQCollection(source: source, kind: .playlists)
+        XCTAssertEqual(songsPreview?.page, page)
+        XCTAssertEqual(listPreview?.page, playlists)
+        let after = await fixture.requests.count
+        XCTAssertEqual(after, before)
+        do {
+            _ = try await restored.qqLibrary(sourceID: "qq", kind: .favorites, allowsCachedFallback: false)
+            XCTFail("A failed upstream check must not renew the cached timestamp")
+        } catch {}
+        await fixture.setOffline(false)
+        try await restored.logout()
+        try await login(restored, second: true)
+        let other = try await restored.getSource(id: "qq")
+        let crossAccount = await restored.cachedQQCollection(source: source, kind: .favorites)
+        let otherPreview = await restored.cachedQQCollection(source: other, kind: .favorites)
+        XCTAssertNil(crossAccount)
+        XCTAssertNil(otherPreview)
+    }
+
+    func testConfirmedRemovalUpdatesExistingDiskPreview() async throws {
+        let root = try directory(), fixture = LocalQQFixture(), credentials = LocalQQTestCredentials()
+        let api = client(root, fixture, credentials)
+        try await login(api)
+        let source = try await api.getSource(id: "qq")
+        _ = try await api.setQQFavorite(sourceID: "qq", trackID: "song1", enabled: true, sessionVersion: source.version)
+        let page = try await api.qqLibrary(sourceID: "qq", kind: .favorites)
+        let designatedCover = try XCTUnwrap(page.playlist?.coverID)
+        _ = try await api.setQQFavorite(sourceID: "qq", trackID: "song1", enabled: false, sessionVersion: source.version)
+        let preview = await api.cachedQQCollection(source: source, kind: .favorites)
+        XCTAssertEqual(preview?.page.tracks.first?.id, "song2")
+        XCTAssertEqual(preview?.page.total, 29)
+        XCTAssertEqual(preview?.page.playlist?.coverID, designatedCover)
+        XCTAssertLessThan(try XCTUnwrap(preview?.checkedAt), Date().addingTimeInterval(-300))
+    }
+
+    func testPlaylistDescriptionSurvivesDetailMappingAndOfflinePreview() async throws {
+        let root = try directory(), fixture = LocalQQFixture(), credentials = LocalQQTestCredentials()
+        let api = client(root, fixture, credentials)
+        try await login(api)
+        let source = try await api.getSource(id: "qq")
+        let lists = try await api.qqLibrary(sourceID: source.id, kind: .playlists)
+        let summary = try XCTUnwrap(lists.playlists.first)
+        XCTAssertEqual(summary.description, "Short preview")
+        let details = try await api.qqLibrary(sourceID: source.id, kind: .playlist, playlistID: summary.id)
+        XCTAssertEqual(details.playlist?.description, "First\nSecond & third")
+        await fixture.setOffline(true)
+        let restored = client(root, fixture, credentials)
+        _ = try await restored.restoreSession()
+        let preview = await restored.cachedQQCollection(source: source, kind: .playlist, playlistID: summary.id)
+        XCTAssertEqual(preview?.page.playlist?.description, details.playlist?.description)
+        let legacy = Data(#"{"id":"8075","name":"List","kind":"playlist","trackCount":30}"#.utf8)
+        XCTAssertNil(try MusicJSON.decoder().decode(QQPlaylistSummary.self, from: legacy).description)
+    }
+
+    func testPlaylistFavoriteIsIsolatedFromSongAndAlbumFavorites() async throws {
+        let api = client(try directory(), LocalQQFixture(), LocalQQTestCredentials())
+        try await login(api)
+        let source = try await api.getSource(id: "qq")
+        for enabled in [true, false] {
+            let saved = try await api.setQQPlaylistFavorite(source: source, playlistID: "8075", enabled: enabled)
+            let read = try await api.isQQPlaylistFavorite(sourceID: source.id, playlistID: "8075")
+            XCTAssertEqual(saved, enabled)
+            XCTAssertEqual(read, enabled)
+            let song = try await api.qqFavoriteState(sourceID: "qq", ids: ["song1"])
+            let album = try await api.isQQAlbumFavorite(sourceID: "qq", albumID: "albumMid")
+            XCTAssertEqual(song.liked["song1"], false)
+            XCTAssertFalse(album)
+        }
+        try await login(api, second: true)
+        do {
+            _ = try await api.setQQPlaylistFavorite(source: source, playlistID: "8075", enabled: true)
+            XCTFail("A stale page must not favorite a playlist for another account")
+        } catch let error as MusicAPIError { XCTAssertEqual(error.code, "VERSION_CONFLICT") }
+    }
+
+    func testAlbumDetailsAndAccountScopedAlbumFavorite() async throws {
+        let api = client(try directory(), LocalQQFixture(), LocalQQTestCredentials())
+        try await login(api)
+        let source = try await api.getSource(id: "qq")
+        let album = try await api.sourceAlbum(id: source.id, resourceID: "albumMid")
+        XCTAssertEqual(album.artist, "B")
+        XCTAssertEqual(album.description, "One\nTwo & Three")
+        XCTAssertEqual(album.tracks?.map(\.id), ["a", "b", "c"])
+        XCTAssertNil(LocalQQMapping.album(.object([:])).description)
+        for target in [true, false] {
+            let saved = try await api.setQQAlbumFavorite(source: source, albumID: album.id, enabled: target)
+            let confirmed = try await api.isQQAlbumFavorite(sourceID: source.id, albumID: album.id)
+            XCTAssertEqual(saved, target)
+            XCTAssertEqual(confirmed, target)
+        }
+        try await login(api, second: true)
+        do {
+            _ = try await api.setQQAlbumFavorite(source: source, albumID: album.id, enabled: true)
+            XCTFail("A stale album page must not mutate the next account")
+        } catch let error as MusicAPIError { XCTAssertEqual(error.code, "VERSION_CONFLICT") }
     }
 
     func testFavoriteWritesAndMediaUseQQDependency() async throws {

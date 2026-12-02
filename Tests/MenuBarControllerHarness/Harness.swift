@@ -21,6 +21,10 @@ final class PlaybackController {
     @ObservationIgnored private var boundaryTask: Task<Void, Never>?
 
     var lyricClockID: ObjectIdentifier { ObjectIdentifier(self) }
+    var lyricPresentationPosition: Double {
+        _ = position
+        return lyricPlaybackPosition()
+    }
     func lyricPlaybackPosition() -> Double {
         base + (isPlaying ? ProcessInfo.processInfo.systemUptime - epoch : 0)
     }

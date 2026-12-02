@@ -4,23 +4,18 @@ import SwiftUI
 private enum DiscoveryDestination: Identifiable {
     case album(String)
     case artist(String)
-    case chart(DiscoveryItem)
-    case charts
     var id: String {
         switch self {
         case .album(let id): "album:" + id
         case .artist(let id): "artist:" + id
-        case .chart(let item): "chart:" + item.id
-        case .charts: "charts"
         }
     }
 }
 
 struct DiscoveryHomeView: View {
     var onManageSources: () -> Void
-    var showsToolbar = true
+    @Binding var page: DiscoveryPage?
     @Environment(AppStore.self) private var store
-    @State private var page: DiscoveryPage?
     private var sources: [SourceConnection] {
         store.sources.filter { $0.kind == "qq" && $0.enabled && $0.state == "active" }
     }
@@ -29,7 +24,7 @@ struct DiscoveryHomeView: View {
         Group {
             if let source {
                 DiscoveryWorkspace(source: source, onManageSources: onManageSources, page: $page)
-                    .id(source.id + String(source.version))
+                    .id("\(source.ownerID):\(source.id):\(source.version)")
             } else {
                 VStack(spacing: 0) {
                     DiscoveryHeader(title: "发现", subtitle: "让好音乐，遇见此刻的你。")
@@ -37,29 +32,29 @@ struct DiscoveryHomeView: View {
                 }
             }
         }
-        .toolbar {
-            if showsToolbar {
-                if #available(macOS 26.0, *) {
-                    ToolbarSpacer(.flexible, placement: .primaryAction)
-                } else {
-                    ToolbarItemGroup(placement: .primaryAction) { Spacer() }
-                }
-                SearchToolbarItem {
-                    if page != nil {
-                        DiscoveryBackButton { page = nil }
-                    } else {
-                        DiscoverySearchButton(onManageSources: onManageSources)
-                    }
-                }
-            }
-        }
-        .onChange(of: source.map { $0.id + String($0.version) }) { _, _ in page = nil }
+        .onChange(of: source.map { "\($0.ownerID):\($0.id):\($0.version)" }) { _, _ in page = nil }
     }
 }
 
-private enum DiscoveryPage {
+enum DiscoveryPage {
     case playlist(DiscoveryItem)
     case daily([SourceTrack])
+    case chart(DiscoveryItem, returnToCharts: Bool = false)
+    case charts
+
+    var previous: DiscoveryPage? {
+        if case .chart(_, returnToCharts: true) = self { return .charts }
+        return nil
+    }
+
+    var transitionID: String {
+        switch self {
+        case .playlist(let item): "playlist:" + item.id
+        case .daily: "daily"
+        case .chart(let item, _): "chart:" + item.id
+        case .charts: "charts"
+        }
+    }
 }
 
 private struct DiscoveryWorkspace: View {
@@ -72,13 +67,15 @@ private struct DiscoveryWorkspace: View {
 
     var body: some View {
         ZStack {
-            // Keep recommendations and their scroll position mounted when opening a playlist.
+            // Keep recommendations and their scroll position mounted when opening a subpage.
             VStack(spacing: 0) {
                 DiscoveryHeader(title: "发现", subtitle: "让好音乐，遇见此刻的你。")
                 RecommendationContent(source: source,
                     onOpenPlaylist: { page = .playlist($0) },
                     onOpenDaily: { page = .daily($0) },
-                    onDailyInvalidated: { if case .daily = page { page = nil } })
+                    onDailyInvalidated: { if case .daily = page { page = nil } },
+                    onOpenChart: { page = .chart($0) },
+                    onOpenCharts: { page = .charts })
             }
             .opacity(page == nil ? 1 : 0)
             .allowsHitTesting(page == nil)
@@ -90,22 +87,25 @@ private struct DiscoveryWorkspace: View {
                     switch page {
                     case .playlist(let item):
                         QQSourcePlaylistContent(source: source, playlistID: item.id, client: store.api,
-                            info: PlaylistPageInfo(title: item.title, coverID: item.coverID, description: item.subtitle),
+                            info: PlaylistPageInfo(title: item.title, coverID: item.coverID, owner: item.subtitle),
                             onManageSources: onManageSources)
                             .id(item.id)
                     case .daily(let tracks):
                         DailyRecommendationContent(source: source, tracks: tracks)
+                    case .chart(let chart, _):
+                        ChartTracksView(source: source, chart: chart)
+                            .id(chart.id)
+                    case .charts:
+                        ChartListView(source: source) { chart in
+                            self.page = .chart(chart, returnToCharts: true)
+                        }
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background {
-                    LinearGradient(
-                        colors: [Color(nsColor: .controlAccentColor).opacity(0.055),
-                                 Color(nsColor: .windowBackgroundColor)],
-                        startPoint: .topLeading, endPoint: .bottomTrailing
-                    )
-                    .background(Color(nsColor: .windowBackgroundColor))
+                    DefaultWorkspaceBackground()
                 }
+                .animation(reduceMotion ? nil : .smooth(duration: 0.25), value: page.transitionID)
                 .transition(reduceMotion ? .opacity : .move(edge: .bottom))
                 .zIndex(1)
             }
@@ -116,7 +116,7 @@ private struct DiscoveryWorkspace: View {
     }
 }
 
-private struct DiscoveryBackButton: View {
+struct DiscoveryBackButton: View {
     var action: () -> Void
     var body: some View {
         Button(action: action) {
@@ -149,6 +149,7 @@ private struct DiscoveryBackButtonGlass: ViewModifier {
 }
 
 private struct DiscoveryHeader: View {
+    @Environment(\.windowToolbarClearance) private var toolbarClearance
     var title: String
     var subtitle: String
     var body: some View {
@@ -158,7 +159,7 @@ private struct DiscoveryHeader: View {
                 Text(subtitle).font(.callout).foregroundStyle(.secondary)
             }
             Spacer()
-        }.padding(.horizontal, 32).padding(.top, 28).padding(.bottom, 22)
+        }.padding(.horizontal, 32).padding(.top, max(28, toolbarClearance)).padding(.bottom, 22)
     }
 }
 
@@ -175,60 +176,141 @@ private struct SourceEmptyState: View {
     }
 }
 
+/// Refresh only while this surface is visible. Sleeping tasks do no work between checks.
+struct DiscoveryRefresh: ViewModifier {
+    @Environment(AppStore.self) private var store
+    @Environment(\.workspaceIsActive) private var workspaceIsActive
+    @Environment(\.scenePhase) private var scenePhase
+    let source: SourceConnection
+    let mode: DiscoveryMode
+    let revision: Int
+    var day: String = ""
+    @Binding var failure: String?
+
+    func body(content: Content) -> some View {
+        let foreground = scenePhase == .active
+        let key = workspaceIsActive ? "\(source.ownerID):\(source.id):\(source.version):\(day):\(revision):\(foreground)" : nil
+        content.task(id: key) {
+            guard workspaceIsActive else { return }
+            if !foreground, mode != .hotwords, store.discoveryPage(from: source, mode: mode) != nil { return }
+            var force = revision > 0
+            while !Task.isCancelled {
+                do {
+                    try await store.refreshDiscovery(from: source, mode: mode, force: force)
+                    try Task.checkCancellation()
+                    failure = nil
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    if store.discoveryPage(from: source, mode: mode) == nil { failure = error.localizedDescription }
+                }
+                guard foreground, mode != .daily else { return }
+                force = false
+                do { try await Task.sleep(for: .seconds(300)) } catch { return }
+            }
+        }
+    }
+}
+
+struct DiscoveryLoadingIndicator: View {
+    @State private var visible = false
+
+    var body: some View {
+        ProgressView().opacity(visible ? 1 : 0)
+            .task {
+                do { try await Task.sleep(for: .milliseconds(150)); visible = true } catch {}
+            }
+    }
+}
+
+private struct AdaptiveGridLayout: Layout {
+    var minimumItemWidth: CGFloat
+    var spacing: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard !subviews.isEmpty else { return .zero }
+        let width = max(minimumItemWidth, proposal.width ?? minimumItemWidth)
+        let columns = max(1, Int(((width + spacing) / (minimumItemWidth + spacing)).rounded(.down)))
+        let itemWidth = (width - CGFloat(columns - 1) * spacing) / CGFloat(columns)
+        var totalHeight: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        for (index, subview) in subviews.enumerated() {
+            let size = subview.sizeThatFits(ProposedViewSize(width: itemWidth, height: nil))
+            rowHeight = max(rowHeight, size.height)
+            let isRowEnd = (index % columns == columns - 1) || (index == subviews.count - 1)
+            if isRowEnd {
+                if totalHeight > 0 { totalHeight += spacing }
+                totalHeight += rowHeight
+                rowHeight = 0
+            }
+        }
+        return CGSize(width: width, height: totalHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard !subviews.isEmpty else { return }
+        let width = max(minimumItemWidth, bounds.width)
+        let columns = max(1, Int(((width + spacing) / (minimumItemWidth + spacing)).rounded(.down)))
+        let itemWidth = (width - CGFloat(columns - 1) * spacing) / CGFloat(columns)
+        var y = bounds.minY
+        var rowStart = 0
+        while rowStart < subviews.count {
+            let rowEnd = min(rowStart + columns, subviews.count)
+            var rowHeight: CGFloat = 0
+            for idx in rowStart..<rowEnd {
+                rowHeight = max(rowHeight, subviews[idx].sizeThatFits(ProposedViewSize(width: itemWidth, height: nil)).height)
+            }
+            for idx in rowStart..<rowEnd {
+                let col = idx - rowStart
+                let x = bounds.minX + CGFloat(col) * (itemWidth + spacing)
+                subviews[idx].place(
+                    at: CGPoint(x: x, y: y),
+                    proposal: ProposedViewSize(width: itemWidth, height: rowHeight))
+            }
+            y += rowHeight + spacing
+            rowStart = rowEnd
+        }
+    }
+}
+
 private struct RecommendationContent: View {
     @Environment(AppStore.self) private var store
     var source: SourceConnection
     var onOpenPlaylist: (DiscoveryItem) -> Void
     var onOpenDaily: ([SourceTrack]) -> Void
     var onDailyInvalidated: () -> Void
-    @State private var data: SourceDiscovery?
+    var onOpenChart: (DiscoveryItem) -> Void
+    var onOpenCharts: () -> Void
+    private var data: SourceDiscovery? { store.discoveryPage(from: source, mode: .recommendations) }
     @State private var failure: String?
     @State private var destination: DiscoveryDestination?
     @State private var revision = 0
 
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 28) {
-                LazyVGrid(
-                    columns: Array(
-                        repeating: GridItem(
-                            .fixed(DiscoveryCardMetrics.recommendationWidth), spacing: DiscoveryCardMetrics.spacing),
-                        count: 2),
-                    alignment: .leading, spacing: DiscoveryCardMetrics.spacing
-                ) {
+            // Keep all 5 home sections non-lazy (<= 12 items each) and omit per-frame ScrollPosition
+            // bindings so vertical scrolling stays purely in AppKit/CoreAnimation with zero SwiftUI
+            // LazySubviewPlacements or NSHostingView.layout() passes per scroll frame.
+            VStack(alignment: .leading, spacing: 28) {
+                HStack(alignment: .top, spacing: DiscoveryCardMetrics.spacing) {
                     PersonalRecommendationSection(source: source, mode: .guessLike)
                     PersonalRecommendationSection(source: source, mode: .daily,
                         onOpenDaily: onOpenDaily, onDailyInvalidated: onDailyInvalidated)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                PersonalizedPlaylistSection(source: source, onOpenPlaylist: onOpenPlaylist)
                 if let data {
-                    if !data.playlists.isEmpty {
-                        section("精选歌单", caption: "为今天挑选一份新的心情") {
-                            ScrollView(.horizontal) {
-                                HStack(alignment: .top, spacing: DiscoveryCardMetrics.spacing) {
-                                    ForEach(data.playlists) { item in
-                                        DiscoveryCard(
-                                            source: source, title: item.title, subtitle: item.subtitle,
-                                            coverID: item.coverID
-                                        ) {
-                                            onOpenPlaylist(item)
-                                        }
-                                    }
-                                }.padding(.bottom, 6)
-                            }.scrollIndicators(.hidden)
-                        }
-                    }
                     if !data.charts.isEmpty {
                         VStack(alignment: .leading, spacing: 14) {
                             HStack {
                                 Text("排行榜").font(.title2.bold())
                                 Spacer()
-                                Button("查看全部", systemImage: "chevron.right") { destination = .charts }.buttonStyle(
+                                Button("查看全部", systemImage: "chevron.right") { onOpenCharts() }.buttonStyle(
                                     .plain
                                 ).foregroundStyle(Color(nsColor: .controlAccentColor))
                             }
-                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), spacing: 16)], spacing: 16) {
+                            AdaptiveGridLayout(minimumItemWidth: 260, spacing: 16) {
                                 ForEach(Array(data.charts.prefix(6))) { chart in
-                                    ChartCard(source: source, chart: chart) { destination = .chart(chart) }
+                                    ChartCard(source: source, chart: chart) { onOpenChart(chart) }
                                 }
                             }
                         }
@@ -246,7 +328,9 @@ private struct RecommendationContent: View {
                                         }
                                     }
                                 }.padding(.bottom, 6)
-                            }.scrollIndicators(.hidden)
+                            }
+                            .frame(height: DiscoveryCardMetrics.height + 6)
+                            .scrollIndicators(.hidden)
                         }
                     }
                     if !data.tracks.isEmpty {
@@ -262,24 +346,12 @@ private struct RecommendationContent: View {
                 } else if let failure {
                     DiscoveryFailure(message: failure) { revision += 1 }
                 } else {
-                    ProgressView().frame(maxWidth: .infinity).padding(24)
+                    DiscoveryLoadingIndicator().frame(maxWidth: .infinity).padding(24)
                 }
-            }.padding(.horizontal, 32).padding(.bottom, 18)
+            }.padding(.horizontal, 32).padding(.bottom, 104)
         }
-        .task(id: revision) {
-            do {
-                let result = try await store.api.discoverSource(id: source.id, mode: .recommendations, limit: 12)
-                try Task.checkCancellation()
-                data = result
-                failure = nil
-            } catch { if !Task.isCancelled { failure = error.localizedDescription } }
-        }
+        .modifier(DiscoveryRefresh(source: source, mode: .recommendations, revision: revision, failure: $failure))
         .sheet(item: $destination) { DiscoverySheet(source: source, destination: $0) }
-        .overlay(alignment: .top) {
-            if data != nil, let failure {
-                Text(failure).font(.caption).padding(10).background(.regularMaterial, in: Capsule())
-            }
-        }
     }
 
     private func section<Content: View>(_ title: String, caption: String, @ViewBuilder content: () -> Content)
@@ -295,6 +367,98 @@ private struct RecommendationContent: View {
     }
 }
 
+/// Account recommendations have their own cache and failure state; public charts stay independent.
+private struct PersonalizedPlaylistSection: View {
+    @Environment(AppStore.self) private var store
+    @Environment(\.workspaceIsActive) private var workspaceIsActive
+    let source: SourceConnection
+    var onOpenPlaylist: (DiscoveryItem) -> Void
+    @State private var failure: String?
+    @State private var pagingFailure: String?
+    @State private var loadingMore = false
+    @State private var changingBatch = false
+    @State private var scrollPosition = ScrollPosition(edge: .leading)
+    private var page: SourceDiscovery? { store.discoveryPage(from: source, mode: .personalizedPlaylists) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("为你推荐").font(.title2.bold())
+                Spacer()
+                Button("换一批", systemImage: "arrow.clockwise") { changeBatch() }
+                    .buttonStyle(.plain).foregroundStyle(Color(nsColor: .controlAccentColor))
+                    .disabled(changingBatch || loadingMore)
+                    .accessibilityIdentifier("discovery.personalized.batch")
+            }
+            if let page {
+                ScrollView(.horizontal) {
+                    HStack(alignment: .top, spacing: DiscoveryCardMetrics.spacing) {
+                        ForEach(page.playlists) { item in
+                            DiscoveryCard(source: source, title: item.title, subtitle: item.subtitle, coverID: item.coverID) {
+                                onOpenPlaylist(item)
+                            }
+                        }
+                        if page.hasMore {
+                            Button("加载更多", systemImage: "chevron.right") { loadMore() }
+                                .buttonStyle(.plain).disabled(loadingMore || changingBatch)
+                                .frame(width: 80, height: DiscoveryCardMetrics.coverSize)
+                                .accessibilityIdentifier("discovery.personalized.more")
+                        }
+                    }.padding(.bottom, 6)
+                }
+                .frame(height: DiscoveryCardMetrics.height + 6)
+                .scrollIndicators(.hidden)
+                .scrollPosition($scrollPosition)
+                .onScrollGeometryChange(for: Bool.self) { geometry in
+                    geometry.contentOffset.x > 24
+                        && geometry.contentSize.width - geometry.contentOffset.x - geometry.containerSize.width < 300
+                } action: { _, nearEnd in
+                    if nearEnd { loadMore() }
+                }
+            } else if let failure {
+                DiscoveryFailure(message: failure) { changeBatch() }
+            } else {
+                DiscoveryLoadingIndicator().frame(maxWidth: .infinity, minHeight: DiscoveryCardMetrics.height)
+            }
+            if let pagingFailure {
+                Text(pagingFailure).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .modifier(DiscoveryRefresh(source: source, mode: .personalizedPlaylists, revision: 0, failure: $failure))
+    }
+
+    private func changeBatch() {
+        guard !changingBatch, !loadingMore, workspaceIsActive else { return }
+        changingBatch = true
+        Task { @MainActor in
+            defer { changingBatch = false }
+            do {
+                try await store.refreshDiscovery(from: source, mode: .personalizedPlaylists, force: true)
+                failure = nil
+                pagingFailure = nil
+                scrollPosition.scrollTo(edge: .leading)
+            } catch {
+                if page == nil { failure = error.localizedDescription }
+                else { pagingFailure = "暂时无法换批，已保留当前推荐。" }
+            }
+        }
+    }
+
+    private func loadMore() {
+        guard !loadingMore, !changingBatch, page?.hasMore == true, workspaceIsActive else { return }
+        loadingMore = true
+        Task { @MainActor in
+            defer { loadingMore = false }
+            do {
+                try await store.loadMoreRecommendedPlaylists(from: source)
+                pagingFailure = nil
+            } catch {
+                pagingFailure = "暂时无法加载更多，可以稍后重试。"
+            }
+        }
+    }
+}
+
 private struct DiscoveryCard: View {
     var source: SourceConnection
     var title: String
@@ -305,7 +469,10 @@ private struct DiscoveryCard: View {
         Button(action: action) {
             VStack(alignment: .leading, spacing: 9) {
                 SourceCover(sourceID: source.id, coverID: coverID, size: DiscoveryCardMetrics.coverSize)
-                    .shadow(color: .black.opacity(0.09), radius: 8, y: 4)
+                    .overlay {
+                        RoundedRectangle(cornerRadius: max(7, DiscoveryCardMetrics.coverSize * 0.07))
+                            .strokeBorder(.primary.opacity(0.08), lineWidth: 0.75)
+                    }
                 Text(title).font(.callout.weight(.semibold)).lineLimit(2).frame(height: 36, alignment: .top)
                 Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }.frame(width: DiscoveryCardMetrics.coverSize, height: DiscoveryCardMetrics.height, alignment: .topLeading)
@@ -342,49 +509,43 @@ private struct DiscoverySheet: View {
         switch destination {
         case .album(let id): SourceDetailView(source: source, selection: .album(id))
         case .artist(let id): SourceDetailView(source: source, selection: .artist(id))
-        case .chart(let chart): ChartTracksView(source: source, chart: chart)
-        case .charts: ChartListView(source: source)
         }
     }
 }
 
 private struct ChartListView: View {
     @Environment(AppStore.self) private var store
-    @Environment(\.dismiss) private var dismiss
     var source: SourceConnection
-    @State private var charts: [DiscoveryItem] = []
-    @State private var selected: DiscoveryItem?
+    var onSelect: (DiscoveryItem) -> Void
+    private var page: SourceDiscovery? { store.discoveryPage(from: source, mode: .recommendations) }
     @State private var error: String?
     @State private var revision = 0
     var body: some View {
-        VStack(spacing: 18) {
-            HStack {
-                Text("排行榜").font(.title2.bold())
-                Spacer()
-                Button("完成") { dismiss() }
-            }
-            if let error { DiscoveryFailure(message: error) { revision += 1 } }
-            ScrollView {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 290))], spacing: 14) {
-                    ForEach(charts) { chart in ChartCard(source: source, chart: chart) { selected = chart } }
+        VStack(spacing: 0) {
+            DiscoveryHeader(title: "排行榜", subtitle: "热度风向，此刻正在流行。")
+            if page == nil, let error {
+                DiscoveryFailure(message: error) { revision += 1 }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 290), spacing: 16)], spacing: 16) {
+                        ForEach(page?.charts ?? []) { chart in
+                            ChartCard(source: source, chart: chart) { onSelect(chart) }
+                        }
+                    }
+                    .padding(.horizontal, 28).padding(.top, 8).padding(.bottom, 108)
                 }
-            }.overlay { if charts.isEmpty && error == nil { ProgressView() } }
-        }.padding(24).frame(width: 820, height: 580)
-            .task(id: revision) {
-                error = nil
-                do {
-                    let result = try await store.api.discoverSource(id: source.id, mode: .charts)
-                    try Task.checkCancellation()
-                    charts = result.charts
-                } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+                .overlay { if page == nil && error == nil { DiscoveryLoadingIndicator() } }
             }
-            .sheet(item: $selected) { ChartTracksView(source: source, chart: $0) }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .modifier(DiscoveryRefresh(source: source, mode: .recommendations, revision: revision, failure: $error))
     }
 }
 
 private struct ChartTracksView: View {
     @Environment(AppStore.self) private var store
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.workspaceIsActive) private var workspaceIsActive
     var source: SourceConnection
     var chart: DiscoveryItem
     @State private var tracks: [SourceTrack] = []
@@ -392,38 +553,128 @@ private struct ChartTracksView: View {
     @State private var hasMore = false
     @State private var loading = false
     @State private var failure: String?
+    @State private var preparing = false
+    @State private var query = ""
+    @State private var playableOnly = false
+    @State private var scroll = QQCollectionScrollState()
+    @State private var followRequest = UUID()
+    @State private var similarTrack: SourceTrack?
+
+    private var isFiltering: Bool {
+        !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || playableOnly
+    }
+
+    private var pageInfo: PlaylistPageInfo {
+        let period = chart.period?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let subtitle = chart.subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let owner = (period?.isEmpty == false ? period : nil) ?? (subtitle.isEmpty ? nil : subtitle)
+        let description = (period?.isEmpty == false && !subtitle.isEmpty && subtitle != period) ? subtitle : nil
+        let count: Int64? = chart.trackCount ?? ((!hasMore && !tracks.isEmpty) ? Int64(tracks.count) : nil)
+        let firstTrackCover = tracks.first?.coverID.flatMap { $0.isEmpty ? nil : $0 }
+            ?? tracks.first(where: { $0.coverID?.isEmpty == false })?.coverID
+        return PlaylistPageInfo(
+            title: chart.title,
+            coverID: chart.coverID,
+            backdropCoverID: firstTrackCover,
+            usesCoverAsBackdrop: false,
+            trackCoverID: firstTrackCover,
+            owner: owner,
+            description: description,
+            trackCount: count
+        )
+    }
+
     var body: some View {
-        VStack(spacing: 14) {
-            HStack(spacing: 16) {
-                SourceCover(sourceID: source.id, coverID: chart.coverID, size: 58)
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(chart.title).font(.title2.bold())
-                    Text(chart.period ?? chart.subtitle).font(.caption).foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button("完成") { dismiss() }
-            }.padding(.horizontal, 24)
-            if let failure { DiscoveryFailure(message: failure) { Task { await load(reset: tracks.isEmpty) } } }
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    ForEach(Array(tracks.enumerated()), id: \.element.id) { index, track in
-                        HStack(spacing: 0) {
-                            Text("\(index + 1)").font(.title3.weight(.semibold)).monospacedDigit().foregroundStyle(
-                                index < 3 ? Color(nsColor: .controlAccentColor) : Color.secondary
-                            ).frame(width: 40)
-                            SourceTrackRow(track: track, source: source)
+        PlaylistPage(sourceID: source.id, info: pageInfo) {
+            PlaylistActionBar(
+                query: $query, playableOnly: $playableOnly, searchPrompt: "搜索本榜单",
+                canPlay: !preparing && tracks.contains(where: \.isPlayable),
+                onPlay: { play(tracks) },
+                onRefresh: { Task { await load(reset: true) } }
+            ) {
+                EmptyView()
+            }
+        } content: {
+            trackContent
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task(id: chart.id) { await load(reset: true) }
+        .onAppear { scroll.isActive = workspaceIsActive }
+        .onDisappear { scroll.isActive = false }
+        .onChange(of: workspaceIsActive) { _, active in scroll.isActive = active }
+        .sheet(item: $similarTrack) { QQSimilarSongsView(source: source, track: $0) }
+    }
+
+    @ViewBuilder
+    private var trackContent: some View {
+        if tracks.isEmpty && loading {
+            ProgressView("正在读取榜单…").frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if tracks.isEmpty, let failure {
+            DiscoveryFailure(message: failure) { Task { await load(reset: true) } }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if tracks.isEmpty {
+            ContentUnavailableView("本期榜单暂无歌曲", systemImage: "music.note.list")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            let visible = tracks.filter { track in
+                (!playableOnly || track.isPlayable) && (term.isEmpty
+                    || ([track.title, track.album] + track.artists).contains { $0.localizedStandardContains(term) })
+            }
+            if visible.isEmpty {
+                ContentUnavailableView("没有匹配的歌曲", systemImage: "magnifyingglass")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                let current = store.player.currentTrack?.bindings
+                    .first { $0.sourceConnectionID == source.id }?.sourceTrackID
+                let currentRow = visible.firstIndex { $0.id == current }
+                QQVirtualTrackList(
+                    tracks: visible, source: source, paginationOffset: isFiltering ? visible.count : offset,
+                    store: store, currentRow: currentRow, isPlaying: store.player.isPlaying,
+                    loadingRow: store.player.isLoading ? currentRow : nil,
+                    followingPlayback: false, followRequest: followRequest, scrollState: scroll,
+                    isActive: workspaceIsActive,
+                    onManualScroll: {},
+                    onPlay: { index in
+                        guard visible.indices.contains(index) else { return }
+                        play(tracks, startingWith: visible[index].id)
+                    },
+                    onNearEnd: {
+                        if hasMore && !loading && !isFiltering {
+                            Task { await load(reset: false) }
                         }
-                        Divider().padding(.leading, 94)
-                    }
-                    if hasMore { Button("加载更多") { Task { await load(reset: false) } }.padding(18).disabled(loading) }
-                    if loading { ProgressView().padding(20) }
-                    if !loading && failure == nil && tracks.isEmpty {
-                        Text("本期榜单暂无歌曲").foregroundStyle(.secondary).padding(40)
+                    },
+                    onFindSimilar: { similarTrack = $0 }
+                )
+                .withPlaylistHeader
+                .overlay(alignment: .bottom) {
+                    if let failure {
+                        HStack(spacing: 10) {
+                            Text(failure).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            Button("重试") { Task { await load(reset: false) } }.buttonStyle(.link)
+                        }
+                        .padding(.horizontal, 14).padding(.vertical, 8)
+                        .background(.regularMaterial, in: Capsule())
+                        .padding(.bottom, 96)
+                    } else if loading {
+                        ProgressView().controlSize(.small).padding(.bottom, 96)
                     }
                 }
             }
-        }.padding(.vertical, 24).frame(width: 820, height: 580).task { await load(reset: true) }
+        }
     }
+
+    private func play(_ all: [SourceTrack], startingWith id: String? = nil) {
+        let queue = all.filter(\.isPlayable)
+        guard !preparing, !queue.isEmpty else { return }
+        let index = id.flatMap { id in queue.firstIndex { $0.id == id } } ?? 0
+        preparing = true
+        Task {
+            defer { preparing = false }
+            await store.playSourceTracks(queue, from: source, startingAt: index)
+        }
+    }
+
     private func load(reset: Bool) async {
         guard !loading else { return }
         loading = true
@@ -433,9 +684,13 @@ private struct ChartTracksView: View {
             let page = try await store.api.discoverSource(
                 id: source.id, mode: .chart, chartID: chart.id, offset: reset ? 0 : offset, limit: 30)
             try Task.checkCancellation()
-            if reset { tracks = [] }
-            let known = Set(tracks.map(\.id))
-            tracks.append(contentsOf: page.tracks.filter { !known.contains($0.id) })
+            if reset {
+                var seen = Set<String>()
+                tracks = page.tracks.filter { seen.insert($0.id).inserted }
+            } else {
+                let known = Set(tracks.map(\.id))
+                tracks.append(contentsOf: page.tracks.filter { !known.contains($0.id) })
+            }
             offset = page.offset + page.tracks.count
             hasMore = page.hasMore
         } catch { if !Task.isCancelled { failure = error.localizedDescription } }
@@ -480,7 +735,7 @@ struct DiscoverySearchButton: View {
                     onSearch: { query = $0; searchRevision += 1 },
                     onOpen: { destination = $0; isExpanded = false },
                     onDismiss: { isExpanded = false })
-                    .id(source.id + String(source.version)).environment(store)
+                    .id("\(source.ownerID):\(source.id):\(source.version)").environment(store)
             } else {
                 SourceEmptyState(onManageSources: { isExpanded = false; onManageSources() })
             }
@@ -500,7 +755,7 @@ private struct DiscoverySearchResults: View {
     var onOpen: (DiscoveryDestination) -> Void
     var onDismiss: () -> Void
     @State private var submitted = ""
-    @State private var hotwords: [String] = []
+    private var hotwords: [String] { store.discoveryPage(from: source, mode: .hotwords)?.hotwords ?? [] }
     @State private var suggestions: [DiscoveryItem] = []
     @State private var catalog: SourceCatalog?
     @State private var loading = false
@@ -519,7 +774,7 @@ private struct DiscoverySearchResults: View {
             LazyVStack(alignment: .leading, spacing: 4) {
                 if text.isEmpty {
                     heading("大家都在搜")
-                    if let hotwordFailure {
+                    if hotwords.isEmpty, let hotwordFailure {
                         Text(hotwordFailure).font(.caption).foregroundStyle(.secondary).padding(12)
                         Button("重新加载热搜") { hotwordRevision += 1 }.padding(.horizontal, 12)
                     }
@@ -584,14 +839,7 @@ private struct DiscoverySearchResults: View {
                 }
             }.padding(.vertical, 10)
         }
-        .task(id: hotwordRevision) {
-            hotwordFailure = nil
-            do {
-                let page = try await store.api.discoverSource(id: source.id, mode: .hotwords)
-                try Task.checkCancellation()
-                hotwords = page.hotwords
-            } catch { if !Task.isCancelled { hotwordFailure = error.localizedDescription } }
-        }
+        .modifier(DiscoveryRefresh(source: source, mode: .hotwords, revision: hotwordRevision, failure: $hotwordFailure))
         .task(id: text) {
             suggestions = []
             suggestionFailure = nil

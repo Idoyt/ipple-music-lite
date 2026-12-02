@@ -1,12 +1,43 @@
 import Foundation
 
+final class CoverSessionPool: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: URLSession?
+
+    func session() -> URLSession {
+        lock.withLock {
+            if let current { return current }
+            let config = URLSessionConfiguration.ephemeral
+            config.urlCache = nil
+            config.httpCookieStorage = nil
+            config.httpShouldSetCookies = false
+            let created = URLSession(configuration: config)
+            current = created
+            return created
+        }
+    }
+
+    func reset() {
+        let old = lock.withLock {
+            let value = current
+            current = nil
+            return value
+        }
+        old?.invalidateAndCancel()
+    }
+
+    deinit { reset() }
+}
+
 /// In-process application data. Only QQ operations cross into the bundled Rain120 dependency.
 actor LocalQQMusicService {
     let configuration: LocalQQMusicConfiguration
     let gateway: QQMusicGateway
+    let coverSessionPool = CoverSessionPool()
     var credential: LocalQQCredential?
     var repository: LocalMusicRepository?
     var generation = 0
+    var favoriteRevision = 0
     var dailyPages: [String: SourceDiscovery] = [:]
     let credentialOrigin = "qq-music-local"
 
@@ -107,6 +138,7 @@ actor LocalQQMusicService {
 
     func logout() throws {
         generation += 1
+        coverSessionPool.reset()
         credential = nil
         repository = nil
         dailyPages.removeAll()
@@ -186,7 +218,7 @@ actor LocalQQMusicService {
                 repository!.history.insert(record, at: 0)
                 repository!.history = Array(repository!.history.prefix(5000))
                 try repository!.write(repository!.history, to: "history.json")
-                try repository!.saveLibrary()
+                repository!.library.revision += 1
                 return record
             }
             let records = repository!.history

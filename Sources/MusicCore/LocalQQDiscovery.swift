@@ -1,19 +1,70 @@
 import Foundation
 
 extension LocalQQMusicService {
+    private func homeFile(_ mode: DiscoveryMode, version: Int64) -> String? {
+        switch mode {
+        case .recommendations: cacheFile("discovery-home:\(version)")
+        case .hotwords, .guessLike, .personalizedPlaylists: cacheFile("discovery-home:\(version):\(mode.rawValue)")
+        default: nil
+        }
+    }
+
+    func discoveryPreview(source expected: SourceConnection, mode: DiscoveryMode) -> CachedDiscovery? {
+        guard let repository, let current = try? source(), current.ownerID == expected.ownerID,
+              current.id == expected.id, current.version == expected.version,
+              let file = homeFile(mode, version: expected.version),
+              let page = try? repository.read(file, as: SourceDiscovery.self),
+              page.isHomePage(for: mode, version: current.version) else { return nil }
+        let date = try? repository.directory.appendingPathComponent(file)
+            .resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        return CachedDiscovery(page: page, checkedAt: date ?? .distantPast)
+    }
+
     func discover(_ parameters: [String: String]) async throws -> SourceDiscovery {
         let mode = parameters["mode"] ?? "recommendations"
         let offset = max(0, Int(parameters["offset"] ?? "0") ?? 0)
         let limit = max(1, min(100, Int(parameters["limit"] ?? "20") ?? 20))
         let version = repository!.library.sessionVersion
+        let ticket = generation
+        func checkSession() throws {
+            guard ticket == generation, !Task.isCancelled else { throw CancellationError() }
+        }
         var result = SourceDiscovery(dateKey: nil, sessionVersion: nil, tracks: [], albums: [], playlists: [], charts: [],
                                      hotwords: [], suggestions: [], offset: offset, limit: limit, hasMore: false)
         switch mode {
+        case "personalized_playlists":
+            let page = Int(parameters["page"] ?? "1") ?? 0
+            guard (1...50).contains(page), offset == 0 else { throw failure(400, "INVALID_INPUT") }
+            let response = try await qq("ipple/qq/recommendations", query: [
+                "kind": mode, "page": String(page), "limit": String(limit),
+            ])
+            try checkSession()
+            var seen = Set<String>()
+            result.playlists = response["items"].list.compactMap { row in
+                let id = row["id"].text, title = row["title"].text
+                guard !id.isEmpty, !title.isEmpty, seen.insert(id).inserted else { return nil }
+                return DiscoveryItem(id: id, title: title, subtitle: row["subtitle"].text, kind: "playlist",
+                                     coverID: LocalQQMapping.imageID(row["cover"].text))
+            }
+            result.offset = (page - 1) * limit
+            result.sessionVersion = version
+            result.hasMore = response["has_more"].flag
+            result.nextPage = result.hasMore ? Int(response["next_page"].integer) : nil
+            guard result.playlists.count <= limit, page > 1 || !result.playlists.isEmpty,
+                  !result.hasMore || (page + 1...min(51, page + 3)).contains(result.nextPage ?? 0) && page < 50 else {
+                throw failure(502, "SOURCE_UNAVAILABLE")
+            }
         case "guess_like", "daily":
             let day = mode == "daily" ? QQRecommendationDay.key() : ""
             let key = cacheFile("discovery:\(version):\(mode):\(day):\(offset):\(limit)")
-            if mode == "daily", let cached = try repository!.read(key, as: SourceDiscovery.self) { return cached }
+            if mode == "daily", let cached = try? repository!.read(key, as: SourceDiscovery.self),
+               cached.dateKey == day, cached.sessionVersion == version, cached.offset == offset, cached.limit == limit,
+               !cached.tracks.isEmpty, cached.tracks.count <= limit,
+               Set(cached.tracks.map(\.id)).count == cached.tracks.count, !cached.hasMore || cached.tracks.count == limit {
+                return cached
+            }
             let response = try await qq("ipple/qq/recommendations", query: ["kind": mode, "offset": String(offset), "limit": String(limit)])
+            try checkSession()
             if mode == "daily", response["date_key"].text != day || QQRecommendationDay.key() != day {
                 throw failure(409, "VERSION_CONFLICT")
             }
@@ -21,23 +72,26 @@ extension LocalQQMusicService {
             result.dateKey = day.isEmpty ? nil : day
             result.sessionVersion = version
             result.hasMore = response["has_more"].flag
-            try remember(result.tracks)
+            if result.tracks.contains(where: { repository?.metadata[$0.id] != $0 }) { try remember(result.tracks) }
             if mode == "daily" { try repository!.write(result, to: key) }
         case "recommendations", "charts", "chart":
-            let requestGeneration = generation
-            let cache = cacheFile("discovery-home:\(version)")
             let response: JSONValue
             do { response = try await qq("getRecommend") }
             catch {
-                guard requestGeneration == generation, !Task.isCancelled else { throw CancellationError() }
-                if mode == "recommendations", (error as? MusicAPIError)?.status != 401,
-                    let cached = try repository!.read(cache, as: SourceDiscovery.self) { return cached }
+                try checkSession()
+                if mode == "recommendations", offset == 0, limit == DiscoveryMode.recommendations.homeLimit,
+                   parameters["fresh"] == nil, (error as? MusicAPIError)?.status != 401,
+                   let current = try? source(), let cached = discoveryPreview(source: current, mode: .recommendations) {
+                    return cached.page
+                }
                 throw error
             }
+            try checkSession()
             result.charts = LocalQQMapping.charts(response)
             if mode == "chart" {
                 guard let chart = result.charts.first(where: { $0.id == parameters["chart_id"] }) else { throw failure(404, "NOT_FOUND") }
                 let ranks = try await qq("getRanks", query: ["topId": chart.id, "period": chart.period ?? "", "page": String(offset), "limit": String(limit)])
+                try checkSession()
                 result.tracks = ranks.at("req_1", "data", "songInfoList").list.map(LocalQQMapping.track).filter { !$0.id.isEmpty }
                 result.charts = [chart]
                 result.hasMore = offset + result.tracks.count < Int(chart.trackCount ?? 0) && result.tracks.count == limit
@@ -50,11 +104,12 @@ extension LocalQQMusicService {
                     return DiscoveryItem(id: id, title: row["title"].text, subtitle: row["username"].text, kind: "playlist",
                                          coverID: LocalQQMapping.imageID(row["cover"].text))
                 }
-                try repository!.write(result, to: cache)
             }
-            try remember(result.tracks + result.albums.flatMap { $0.tracks ?? [] })
+            let tracks = result.tracks + result.albums.flatMap { $0.tracks ?? [] }
+            if tracks.contains(where: { repository?.metadata[$0.id] != $0 }) { try remember(tracks) }
         case "hotwords":
             let response = try await qq("getHotkey")
+            try checkSession()
             result.hotwords = response.at("data", "hotkey").list.map { $0["k"].text }.filter { !$0.isEmpty }
         case "suggestions":
             let term = parameters["q"] ?? ""
@@ -68,6 +123,11 @@ extension LocalQQMusicService {
                 }
             }
         default: throw failure(400, "UNSUPPORTED")
+        }
+        if let lane = DiscoveryMode(rawValue: mode), result.offset == 0, limit == lane.homeLimit,
+           let file = homeFile(lane, version: version) {
+            guard result.isHomePage(for: lane, version: version) else { throw failure(502, "SOURCE_UNAVAILABLE") }
+            try repository!.write(result, to: file)
         }
         return result
     }

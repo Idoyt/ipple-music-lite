@@ -1,5 +1,5 @@
+import Accelerate
 import AppKit
-import CoreImage
 import ImageIO
 
 /// Immutable pixels shared by views and preloads. Presentation size belongs to the view,
@@ -72,14 +72,38 @@ final class DecodedCoverCache {
         let task: Task<Result?, Never>
     }
 
-    static let shared = DecodedCoverCache()
+    static let shared = DecodedCoverCache(strongRetentionLimit: 96)
     private let entryLimit: Int
+    private let strongRetentionLimit: Int
     private var images: [Key: Entry] = [:]
+    private var retainedOrder: [Key] = []
+    private var retainedImages: [Key: DecodedCoverBitmap] = [:]
     private var requests: [Key: Request] = [:]
     private var useCounter: UInt64 = 0
 
-    init(entryLimit: Int = 1_024) { self.entryLimit = max(1, entryLimit) }
+    init(entryLimit: Int = 1_024, strongRetentionLimit: Int = 0) {
+        self.entryLimit = max(1, entryLimit)
+        self.strongRetentionLimit = max(0, strongRetentionLimit)
+    }
     var indexedImageCount: Int { images.count }
+
+    func cachedImage(
+        for identity: Identity, maximumPixelSize: Int, timing: DecodeTiming = .immediate
+    ) -> DecodedCoverBitmap? {
+        let pixels = min(640, max(1, maximumPixelSize))
+        let key = Key(identity: identity, pixels: pixels, blurred: false, timing: timing)
+        if let retained = retainedImages[key] {
+            touchRetained(key, image: retained)
+            return retained
+        }
+        if let entry = images[key], let image = entry.image {
+            useCounter &+= 1
+            entry.used = useCounter
+            retainIfEligible(key, image: image)
+            return image
+        }
+        return nil
+    }
 
     func image(
         for identity: Identity, maximumPixelSize: Int, timing: DecodeTiming = .immediate,
@@ -92,11 +116,19 @@ final class DecodedCoverCache {
         ) {
             demand in
             guard let data = try? await load(), !Task.isCancelled, demand.isNeeded else { return nil }
-            let decoded = await Task.detached(priority: Task.currentPriority) {
-                autoreleasepool {
-                    demand.isNeeded ? decodedCoverThumbnail(data, maximumPixelSize: pixels, timing: timing) : nil
-                }
-            }.value
+            let acquired = await DecodeLimiter.shared.acquire()
+            guard acquired else { return nil }
+            let decoded: CGImage?
+            if !Task.isCancelled && demand.isNeeded {
+                decoded = await Task.detached(priority: Task.currentPriority) {
+                    autoreleasepool {
+                        demand.isNeeded ? decodedCoverThumbnail(data, maximumPixelSize: pixels, timing: timing) : nil
+                    }
+                }.value
+            } else {
+                decoded = nil
+            }
+            await DecodeLimiter.shared.release()
             guard !Task.isCancelled, demand.isNeeded, let decoded else { return nil }
             return DecodedCoverBitmap(decoded)
         }
@@ -105,9 +137,17 @@ final class DecodedCoverCache {
     func blurredImage(for identity: Identity, original: DecodedCoverBitmap) async -> DecodedCoverBitmap? {
         await sharedImage(for: Key(identity: identity, pixels: 256, blurred: true, timing: .immediate)) { demand in
             let sharp = original.cgImage
-            let decoded = await Task.detached(priority: Task.currentPriority) {
-                autoreleasepool { demand.isNeeded ? blurredCoverThumbnail(sharp) : nil }
-            }.value
+            let acquired = await DecodeLimiter.shared.acquire()
+            guard acquired else { return nil }
+            let decoded: CGImage?
+            if !Task.isCancelled && demand.isNeeded {
+                decoded = await Task.detached(priority: Task.currentPriority) {
+                    autoreleasepool { demand.isNeeded ? fastBlurredCGImage(sharp, maxDimension: 256, kernelWidth: 27) : nil }
+                }.value
+            } else {
+                decoded = nil
+            }
+            await DecodeLimiter.shared.release()
             guard !Task.isCancelled, demand.isNeeded, let decoded else { return nil }
             return DecodedCoverBitmap(decoded)
         }
@@ -120,6 +160,27 @@ final class DecodedCoverCache {
         }
         requests.removeAll()
         images.removeAll()
+        retainedOrder.removeAll()
+        retainedImages.removeAll()
+    }
+
+    private func retainIfEligible(_ key: Key, image: DecodedCoverBitmap) {
+        guard strongRetentionLimit > 0, !key.blurred, key.pixels <= 360 else { return }
+        touchRetained(key, image: image)
+    }
+
+    private func touchRetained(_ key: Key, image: DecodedCoverBitmap) {
+        if retainedImages[key] != nil {
+            if let idx = retainedOrder.firstIndex(of: key) {
+                retainedOrder.remove(at: idx)
+            }
+        }
+        retainedImages[key] = image
+        retainedOrder.append(key)
+        while retainedOrder.count > strongRetentionLimit {
+            let evicted = retainedOrder.removeFirst()
+            retainedImages.removeValue(forKey: evicted)
+        }
     }
 
     private func sharedImage(for key: Key, load: @escaping @MainActor (Demand) async -> DecodedCoverBitmap?) async
@@ -127,8 +188,13 @@ final class DecodedCoverCache {
     {
         guard !Task.isCancelled else { return nil }
         useCounter &+= 1
+        if let retained = retainedImages[key] {
+            touchRetained(key, image: retained)
+            return retained
+        }
         if let entry = images[key], let image = entry.image {
             entry.used = useCounter
+            retainIfEligible(key, image: image)
             return image
         }
         let consumer = UUID()
@@ -170,6 +236,7 @@ final class DecodedCoverCache {
                 }
                 useCounter &+= 1
                 images[key] = Entry(image, used: useCounter)
+                retainIfEligible(key, image: image)
             }
         }
         return request.task.isCancelled ? nil : result?.image
@@ -199,10 +266,101 @@ private func decodedCoverThumbnail(
         ] as CFDictionary)
 }
 
-private func blurredCoverThumbnail(_ sharp: CGImage) -> CGImage? {
-    let scale = min(1, 256 / CGFloat(max(sharp.width, sharp.height)))
-    let input = CIImage(cgImage: sharp).transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-    let blurred = input.clampedToExtent().applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 14])
-        .cropped(to: input.extent)
-    return CIContext(options: [.cacheIntermediates: false]).createCGImage(blurred, from: input.extent)
+/// Bounds concurrent ImageIO / vImage cover decodes so startup bursts don't saturate every CPU core.
+private actor DecodeLimiter {
+    static let shared = DecodeLimiter(limit: 3)
+    private let limit: Int
+    private var active = 0
+    private var waiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
+
+    init(limit: Int) { self.limit = max(1, limit) }
+
+    func acquire() async -> Bool {
+        if Task.isCancelled { return false }
+        if active < limit {
+            active += 1
+            return true
+        }
+        let id = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(returning: false)
+                } else if active < limit {
+                    active += 1
+                    continuation.resume(returning: true)
+                } else {
+                    waiters.append((id, continuation))
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id) }
+        }
+    }
+
+    private func cancelWaiter(_ id: UUID) {
+        if let index = waiters.firstIndex(where: { $0.id == id }) {
+            let waiter = waiters.remove(at: index)
+            waiter.continuation.resume(returning: false)
+        }
+    }
+
+    func release() {
+        if !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.continuation.resume(returning: true)
+            return
+        }
+        active = max(0, active - 1)
+    }
+}
+
+/// Pure Accelerate 3-pass box blur approximating Gaussian blur in <1 ms without initializing
+/// CoreImage / Metal shader libraries on startup.
+func fastBlurredCGImage(_ source: CGImage, maxDimension: Int = 256, kernelWidth: Int = 27) -> CGImage? {
+    let maxSide = max(source.width, source.height)
+    guard maxSide > 0 else { return nil }
+    let scale = min(1.0, CGFloat(maxDimension) / CGFloat(maxSide))
+    let width = max(1, Int((CGFloat(source.width) * scale).rounded()))
+    let height = max(1, Int((CGFloat(source.height) * scale).rounded()))
+    let bytesPerRow = width * 4
+    let byteCount = bytesPerRow * height
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+
+    let bufA = UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 16)
+    let bufB = UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 16)
+    defer {
+        bufA.deallocate()
+        bufB.deallocate()
+    }
+
+    guard let drawContext = CGContext(
+        data: bufA, width: width, height: height, bitsPerComponent: 8,
+        bytesPerRow: bytesPerRow, space: colorSpace, bitmapInfo: bitmapInfo)
+    else { return nil }
+    drawContext.interpolationQuality = .low
+    drawContext.draw(source, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+    var vA = vImage_Buffer(data: bufA, height: vImagePixelCount(height), width: vImagePixelCount(width), rowBytes: bytesPerRow)
+    var vB = vImage_Buffer(data: bufB, height: vImagePixelCount(height), width: vImagePixelCount(width), rowBytes: bytesPerRow)
+    let kernel = UInt32(max(3, min(width, height) > 3 ? (kernelWidth | 1) : 3))
+    let flags = vImage_Flags(kvImageEdgeExtend)
+
+    let tempSize = vImageBoxConvolve_ARGB8888(
+        &vA, &vB, nil, 0, 0, kernel, kernel, nil, flags | vImage_Flags(kvImageGetTempBufferSize))
+    guard tempSize >= 0 else { return nil }
+    let temp = tempSize > 0 ? UnsafeMutableRawPointer.allocate(byteCount: tempSize, alignment: 16) : nil
+    defer { temp?.deallocate() }
+
+    guard vImageBoxConvolve_ARGB8888(&vA, &vB, temp, 0, 0, kernel, kernel, nil, flags) == kvImageNoError,
+        vImageBoxConvolve_ARGB8888(&vB, &vA, temp, 0, 0, kernel, kernel, nil, flags) == kvImageNoError,
+        vImageBoxConvolve_ARGB8888(&vA, &vB, temp, 0, 0, kernel, kernel, nil, flags) == kvImageNoError
+    else { return nil }
+
+    guard let outContext = CGContext(
+        data: bufB, width: width, height: height, bitsPerComponent: 8,
+        bytesPerRow: bytesPerRow, space: colorSpace, bitmapInfo: bitmapInfo)
+    else { return nil }
+    return outContext.makeImage()
 }

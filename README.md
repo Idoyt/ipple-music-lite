@@ -19,7 +19,7 @@
 **构建需要 Xcode 26 或更高版本，应用最低支持 macOS 15。** 在仓库根目录运行以下命令即可打开应用。
 
 ```sh
-make mac-run
+make mac-build
 ```
 
 首次构建需要联网。脚本会下载并校验便携版 Node 和固定版本的 [Rain120/qq-music-api](https://github.com/Rain120/qq-music-api)，安装锁定的 npm 依赖，再将运行时放入应用包。后续构建会复用本地缓存，无需另行部署后端。
@@ -52,7 +52,8 @@ make mac-run
 
 | 命令 | 用途 |
 | --- | --- |
-| `make mac-build` | 构建应用，产物位于 `.local/player-build/Build/Products/Debug/Ipple Music.app`。 |
+| `make mac-build` 或 `make mac-run` | 构建成功后，正常退出同一构建目录中正在运行的旧版并启动新版。 |
+| `make mac-build-only` | 仅编译，适用于 CI。产物位于 `.local/player-build/Build/Products/Debug/Ipple Music.app`。 |
 | `make mac-test` 或 `swift test` | 运行 Swift 测试，覆盖账号会话、资料库、歌词与媒体缓存等。 |
 | `make qq-test` | 使用项目准备的 Node 运行 QQ 音乐适配层测试。 |
 

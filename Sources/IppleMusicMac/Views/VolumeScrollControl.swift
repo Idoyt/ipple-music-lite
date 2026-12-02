@@ -17,6 +17,10 @@ struct VolumeScrollControl: NSViewRepresentable {
         view.isEnabled = isEnabled
     }
 
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: VolumeScrollAnchor, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
     static func dismantleNSView(_ view: VolumeScrollAnchor, coordinator: ()) {
         view.isEnabled = false
         view.onAdjustment = nil

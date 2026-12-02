@@ -15,6 +15,7 @@ struct TimedLyricsViewport: NSViewRepresentable {
     let isPresented: Bool
     let onManualScroll: () -> Void
     let onSeek: (Double) -> Void
+    var onBackgroundClick: (() -> Void)? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
 
@@ -24,6 +25,10 @@ struct TimedLyricsViewport: NSViewRepresentable {
         let appearance: NSAppearance.Name = colorScheme == .dark ? .darkAqua : .aqua
         if view.appearance?.name != appearance { view.appearance = NSAppearance(named: appearance) }
         view.configure(self, animated: !reduceMotion)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: TimedLyricScrollView, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
     }
 
     static func dismantleNSView(_ view: TimedLyricScrollView, coordinator: ()) {
@@ -37,18 +42,33 @@ final class TimedLyricScrollView: NSScrollView {
         let originalHeight: CGFloat
     }
 
+    private struct CompositorFollow {
+        let start: CGFloat
+        let target: CGFloat
+        let startedAt: CFTimeInterval
+        let duration: CFTimeInterval
+    }
+
+    private static let compositorFollowKey = "doc-lyric-follow"
+    private static let maxCachedRows = 96
+
     private let document = LyricDocument()
     private let fade = CAGradientLayer()
     private var configuration: TimedLyricsViewport?
     private var metrics: [RowFrame] = []
     private var visibleRows: [Int: NativeLyricRow] = [:]
+    private var rowCache: [Int: NativeLyricRow] = [:]
+    private var rowCacheOrder: [Int] = []
     private var measuredSize: CGSize = .zero
     private var settingOffset = false
     private var canAnimate = false
-    private var animationStart: CGFloat?
     private var manual = false
     private var preparedRowsRect = CGRect.zero
-    private let returnClock = LyricReturnClock()
+    private let scrollDriver = LyricScrollDriver()
+    private var compositorFollow: CompositorFollow?
+    private var backgroundClickOrigin: NSPoint?
+    private var cursorTrackingArea: NSTrackingArea?
+    private var pointingCursorActive = false
 
     // The override only interrupts following; AppKit still handles precision and momentum events.
     override class var isCompatibleWithResponsiveScrolling: Bool { true }
@@ -79,16 +99,31 @@ final class TimedLyricScrollView: NSScrollView {
     required init?(coder: NSCoder) { nil }
 
     var displayedOffset: CGFloat {
-        let target = contentView.bounds.minY
-        guard let layer = document.layer, layer.animation(forKey: "lyric-follow") != nil else { return target }
-        if let presentation = layer.presentation() {
-            return target - presentation.transform.m42 * layerDirection
+        if let layer = document.layer, layer.animation(forKey: Self.compositorFollowKey) != nil,
+           let presentation = layer.presentation()
+        {
+            return contentView.bounds.minY - presentation.transform.m42
         }
-        return animationStart ?? target
+        if let follow = compositorFollow {
+            let elapsed = CACurrentMediaTime() - follow.startedAt
+            if elapsed >= 0, elapsed < follow.duration {
+                let omega = 11.5
+                let progress = CGFloat(1 - (1 + omega * elapsed) * exp(-omega * elapsed))
+                return follow.start + (follow.target - follow.start) * min(1, max(0, progress))
+            }
+        }
+        return contentView.bounds.minY
     }
 
-    // NSClipView uses the document's flippedness. Its backing layer may use the reverse Y axis.
-    private var layerDirection: CGFloat { contentView.layer?.isGeometryFlipped == true ? 1 : -1 }
+    private var isFollowingAnimated: Bool {
+        if scrollDriver.isAnimating || document.layer?.animation(forKey: Self.compositorFollowKey) != nil {
+            return true
+        }
+        if let follow = compositorFollow {
+            return CACurrentMediaTime() - follow.startedAt < follow.duration
+        }
+        return false
+    }
 
     func configure(_ next: TimedLyricsViewport, animated: Bool) {
         let previous = configuration
@@ -96,7 +131,7 @@ final class TimedLyricScrollView: NSScrollView {
         canAnimate = animated
         let resumes = manual && next.following && previous?.following == false
         if !next.following {
-            settleAnimation()
+            stopFollowingAnimation(snapToDisplayed: true)
             manual = true
         }
         if next.following, previous?.following == false { manual = false }
@@ -105,19 +140,24 @@ final class TimedLyricScrollView: NSScrollView {
             preparedRowsRect = .zero
             for row in visibleRows.values { row.removeFromSuperview() }
             visibleRows.removeAll()
+            rowCache.removeAll()
+            rowCacheOrder.removeAll()
         }
         if layoutRowsIfNeeded() { return }
 
         let changedPresentation = previous?.isPresented != next.isPresented
-        if !manual, resumes || previous?.activeRow != next.activeRow || changedPresentation {
+        let needsImmediatePosition = !animated && isFollowingAnimated
+        if !manual, resumes || previous?.activeRow != next.activeRow || changedPresentation || needsImmediatePosition {
             let visibleMotion = animated && next.isPresented && previous?.isPresented == true
             center(
-                next.activeRow ?? 0, animated: visibleMotion && (resumes || next.isPlaying),
-                preserveCenteredPosition: changedPresentation,
-                fromCurrentPosition: resumes || returnClock.timer != nil)
+                next.activeRow ?? 0,
+                animated: visibleMotion && (resumes || next.isPlaying),
+                allowCompositor: !resumes
+            )
         }
         if previous?.canSeek != next.canSeek {
             for (index, row) in visibleRows { update(row, at: index) }
+            if !next.canSeek { setPointingCursor(false) }
         } else {
             if let old = previous?.activeRow, old != next.activeRow, let row = visibleRows[old] {
                 update(row, at: old)
@@ -138,9 +178,14 @@ final class TimedLyricScrollView: NSScrollView {
     @discardableResult private func layoutRowsIfNeeded() -> Bool {
         let size = contentView.bounds.size
         guard let configuration, size.width > 0, size.height > 0, size != measuredSize else { return false }
+        let widthChanged = abs(size.width - measuredSize.width) > 0.25
         let previousOffset = displayedOffset
         measuredSize = size
         preparedRowsRect = .zero
+        if widthChanged {
+            rowCache.removeAll()
+            rowCacheOrder.removeAll()
+        }
         stopFollowingAnimation()
         let horizontal = configuration.centered ? 82.0 : 18.0
         let width = max(1, size.width - horizontal * 2)
@@ -178,90 +223,130 @@ final class TimedLyricScrollView: NSScrollView {
             ).height)
     }
 
-    private func center(
-        _ row: Int, animated: Bool, preserveCenteredPosition: Bool = false, fromCurrentPosition: Bool = false
-    ) {
+    private func center(_ row: Int, animated: Bool, allowCompositor: Bool = true) {
         guard metrics.indices.contains(row) else { return }
-        let target = metrics[row].frame.midY - measuredSize.height / 2
-        if preserveCenteredPosition, document.layer?.animation(forKey: "lyric-follow") == nil,
-            abs(target - contentView.bounds.minY) < 0.5
-        {
-            return
-        }
-        move(to: target, animated: animated, fromCurrentPosition: fromCurrentPosition)
+        move(to: metrics[row].frame.midY - measuredSize.height / 2, animated: animated, allowCompositor: allowCompositor)
     }
 
-    private func move(to offset: CGFloat, animated: Bool, fromCurrentPosition: Bool = false) {
-        guard let layer = document.layer else { return }
-        let before = displayedOffset
-        let maxY = max(0, document.frame.height - measuredSize.height)
-        let target = min(max(offset, 0), maxY)
+    private func move(to offset: CGFloat, animated: Bool, allowCompositor: Bool = true) {
+        let start = displayedOffset
+        let target = min(max(offset, 0), max(0, document.frame.height - measuredSize.height))
+        guard animated, window != nil, abs(target - start) > 0.5 else {
+            stopFollowingAnimation()
+            setOffset(target)
+            return
+        }
+        // Short cue-to-cue advances animate on the GPU compositor with zero main-thread display-link ticks.
+        if allowCompositor, abs(target - start) <= 240, let docLayer = document.layer {
+            stopFollowingAnimation()
+            let span = CGRect(
+                x: 0,
+                y: min(start, target),
+                width: measuredSize.width,
+                height: abs(target - start) + measuredSize.height
+            )
+            prepareRows(in: span)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            setOffset(target, prepare: false)
+            CATransaction.commit()
+            let spring = CASpringAnimation(keyPath: "transform.translation.y")
+            spring.fromValue = target - start
+            spring.toValue = CGFloat(0)
+            spring.mass = 1
+            spring.stiffness = 132
+            spring.damping = 23
+            spring.initialVelocity = 0
+            let duration = min(0.75, spring.settlingDuration)
+            spring.duration = duration
+            spring.isRemovedOnCompletion = true
+            compositorFollow = CompositorFollow(
+                start: start, target: target, startedAt: CACurrentMediaTime(), duration: duration
+            )
+            docLayer.add(spring, forKey: Self.compositorFollowKey)
+            return
+        }
         stopFollowingAnimation()
-        // Keep the adjacent rows alive while the compositor moves them across the viewport.
-        let distance = target - before
-        if fromCurrentPosition, animated, window != nil, abs(distance) > 1 {
-            returnToCurrentLine(from: before, to: target)
-            return
+        scrollDriver.animate(in: self, from: start, to: target) { [weak self] y in
+            guard let self else { return false }
+            guard self.window != nil, !self.manual, self.configuration?.isPresented == true else { return false }
+            self.setOffset(y)
+            return true
         }
-        let from = target - min(max(distance, -measuredSize.height), measuredSize.height)
-        let moves = animated && window != nil && abs(distance) > 1
-        updateVisibleRows(from: moves ? min(from, target) : target, to: moves ? max(from, target) : target)
-        setOffset(target)
-        guard moves else { return }
-
-        let animation = CABasicAnimation(keyPath: "transform.translation.y")
-        animation.fromValue = (target - from) * layerDirection
-        animation.toValue = 0
-        animation.duration = 0.18
-        animation.timingFunction = CAMediaTimingFunction(name: .easeOut)
-        animationStart = from
-        layer.add(animation, forKey: "lyric-follow")
     }
 
-    // Every manual return moves the real viewport, including short moves near the
-    // document edges where a translated layer can expose a premature clip jump.
-    // Keep ordinary playback following on the compositor and prepare visible rows only.
-    private func returnToCurrentLine(from start: CGFloat, to target: CGFloat) {
-        let started = ProcessInfo.processInfo.systemUptime
-        let screens = abs(target - start) / max(1, measuredSize.height)
-        let duration = min(0.65, 0.28 + Double(screens) * 0.045)
-        setOffset(start)
-        updateVisibleRows(from: start, to: start)
-        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                guard self.window != nil, !self.manual, self.configuration?.isPresented == true else {
-                    self.returnClock.cancel()
-                    return
-                }
-                let progress = min(1, (ProcessInfo.processInfo.systemUptime - started) / duration)
-                let eased = progress * progress * (3 - 2 * progress)
-                let y = start + (target - start) * eased
-                self.setOffset(y)
-                self.updateVisibleRows(from: y, to: y)
-                if progress == 1 { self.returnClock.cancel() }
-            }
+    func stopFollowingAnimation(snapToDisplayed: Bool = false) {
+        let wasCompositorAnimating =
+            document.layer?.animation(forKey: Self.compositorFollowKey) != nil
+            || (compositorFollow.map { CACurrentMediaTime() - $0.startedAt < $0.duration } ?? false)
+        let liveOffset = snapToDisplayed && wasCompositorAnimating ? displayedOffset : nil
+        document.layer?.removeAnimation(forKey: Self.compositorFollowKey)
+        compositorFollow = nil
+        scrollDriver.cancel()
+        if let liveOffset {
+            setOffset(liveOffset)
         }
-        returnClock.timer = timer
-        RunLoop.main.add(timer, forMode: .common)
-    }
-
-    func stopFollowingAnimation() {
-        returnClock.cancel()
-        document.layer?.removeAnimation(forKey: "lyric-follow")
-        animationStart = nil
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window == nil { stopFollowingAnimation() }
+        if window == nil {
+            stopFollowingAnimation()
+            setPointingCursor(false)
+        }
     }
 
-    private func setOffset(_ y: CGFloat) {
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let cursorTrackingArea { removeTrackingArea(cursorTrackingArea) }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        cursorTrackingArea = area
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: event)
+        guard configuration?.canSeek == true else {
+            setPointingCursor(false)
+            return
+        }
+        let docPoint = document.convert(event.locationInWindow, from: nil)
+        let overText = visibleRows.values.contains { row in
+            row.frame.contains(docPoint) && row.containsText(at: row.convert(docPoint, from: document))
+        }
+        setPointingCursor(overText)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        setPointingCursor(false)
+    }
+
+    private func setPointingCursor(_ pointing: Bool) {
+        guard pointingCursorActive != pointing else { return }
+        pointingCursorActive = pointing
+        if pointing {
+            NSCursor.pointingHand.set()
+        } else {
+            NSCursor.arrow.set()
+        }
+    }
+
+    private func setOffset(_ y: CGFloat, prepare: Bool = true) {
         settingOffset = true
+        let posted = contentView.postsBoundsChangedNotifications
+        contentView.postsBoundsChangedNotifications = false
         contentView.scroll(to: .init(x: 0, y: y))
-        reflectScrolledClipView(contentView)
+        contentView.postsBoundsChangedNotifications = posted
         settingOffset = false
+        if prepare {
+            prepareRows(in: contentView.bounds)
+        }
     }
 
     override func scrollWheel(with event: NSEvent) {
@@ -269,23 +354,21 @@ final class TimedLyricScrollView: NSScrollView {
         super.scrollWheel(with: event)
     }
 
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        if NSApp.currentEvent?.type == .leftMouseDown, frame.contains(point) {
-            settleAnimation()
-        }
-        return super.hitTest(point)
+    override func mouseDown(with event: NSEvent) {
+        backgroundClickOrigin = convert(event.locationInWindow, from: nil)
     }
 
-    private func settleAnimation() {
-        returnClock.cancel()
-        guard let layer = document.layer, layer.animation(forKey: "lyric-follow") != nil else { return }
-        let position = displayedOffset
-        layer.removeAnimation(forKey: "lyric-follow")
-        setOffset(position)
+    override func mouseUp(with event: NSEvent) {
+        guard let origin = backgroundClickOrigin else { return }
+        backgroundClickOrigin = nil
+        let point = convert(event.locationInWindow, from: nil)
+        if hypot(point.x - origin.x, point.y - origin.y) <= 6 {
+            configuration?.onBackgroundClick?()
+        }
     }
 
     private func interruptFollowing() {
-        settleAnimation()
+        stopFollowingAnimation(snapToDisplayed: true)
         guard !manual else { return }
         manual = true
         configuration?.onManualScroll()
@@ -293,29 +376,26 @@ final class TimedLyricScrollView: NSScrollView {
 
     @objc private func boundsChanged() {
         guard !settingOffset, !metrics.isEmpty, contentView.bounds.size == measuredSize else { return }
-        let offset = contentView.bounds.minY
         interruptFollowing()
-        updateVisibleRows(from: offset, to: offset)
-    }
-
-    private func updateVisibleRows(from: CGFloat, to: CGFloat) {
-        prepareRows(in: CGRect(x: 0, y: from, width: measuredSize.width, height: to - from + measuredSize.height))
+        prepareRows(in: contentView.bounds)
     }
 
     private func prepareRows(in requested: CGRect) {
         guard !settingOffset, !metrics.isEmpty, measuredSize.height > 0 else { return }
-        // Bound AppKit's speculative overdraw. Keep extra rows while manually scrolling so tiny
-        // trackpad deltas do not repeatedly create views, measure text and rebuild accessibility.
+        // Bound AppKit's speculative overdraw strictly around the viewport so fast scrolls
+        // never instantiate 40+ rows in a single frame, while caching scrolled-out rows for reuse.
         let viewport = contentView.bounds
-        let limit = manual ? viewport.insetBy(dx: 0, dy: -measuredSize.height) : document.bounds
-        let required = requested.intersection(limit).intersection(document.bounds)
+        let margin = manual ? min(measuredSize.height * 0.65, 420) : min(measuredSize.height * 0.45, 240)
+        let allowed = viewport.insetBy(dx: 0, dy: -margin).intersection(document.bounds)
+        let required = requested.intersection(allowed)
         guard !required.isNull, !required.isEmpty else { return }
         if preparedRowsRect.contains(required) {
-            document.preparedContentRect = preparedRowsRect
+            if document.preparedContentRect != preparedRowsRect {
+                document.preparedContentRect = preparedRowsRect
+            }
             return
         }
-        let padding = manual ? measuredSize.height * 0.75 : min(96, measuredSize.height * 0.18)
-        let coverage = required.insetBy(dx: 0, dy: -padding).intersection(document.bounds)
+        let coverage = allowed.union(required).intersection(document.bounds)
         let minY = coverage.minY
         let maxY = coverage.maxY
         var lower = 0
@@ -327,7 +407,10 @@ final class TimedLyricScrollView: NSScrollView {
         let visible = (lower..<metrics.count).prefix { metrics[$0].frame.minY <= maxY }
         let previous = Set(visibleRows.keys)
         for index in Array(visibleRows.keys) where !visible.contains(index) {
-            visibleRows.removeValue(forKey: index)?.removeFromSuperview()
+            if let removed = visibleRows.removeValue(forKey: index) {
+                removed.removeFromSuperview()
+                cacheRow(removed, for: index)
+            }
         }
         for index in visible {
             let metric = metrics[index]
@@ -335,8 +418,13 @@ final class TimedLyricScrollView: NSScrollView {
                 row.place(in: metric.frame, originalHeight: metric.originalHeight)
                 continue
             }
-            guard let cue = configuration?.cues[index] else { continue }
-            let row = NativeLyricRow(cue: cue)
+            let row: NativeLyricRow
+            if let cached = takeCachedRow(for: index) {
+                row = cached
+            } else {
+                guard let cue = configuration?.cues[index] else { continue }
+                row = NativeLyricRow(cue: cue)
+            }
             row.place(in: metric.frame, originalHeight: metric.originalHeight)
             update(row, at: index)
             document.addSubview(row)
@@ -346,7 +434,27 @@ final class TimedLyricScrollView: NSScrollView {
             document.setAccessibilityChildren(visible.compactMap { visibleRows[$0] })
         }
         preparedRowsRect = coverage
-        document.preparedContentRect = coverage
+        if document.preparedContentRect != coverage {
+            document.preparedContentRect = coverage
+        }
+    }
+
+    private func cacheRow(_ row: NativeLyricRow, for index: Int) {
+        if rowCache[index] != nil {
+            rowCacheOrder.removeAll { $0 == index }
+        }
+        rowCache[index] = row
+        rowCacheOrder.append(index)
+        if rowCacheOrder.count > Self.maxCachedRows {
+            let evicted = rowCacheOrder.removeFirst()
+            rowCache.removeValue(forKey: evicted)
+        }
+    }
+
+    private func takeCachedRow(for index: Int) -> NativeLyricRow? {
+        guard let row = rowCache.removeValue(forKey: index) else { return nil }
+        rowCacheOrder.removeAll { $0 == index }
+        return row
     }
 
     private func update(_ row: NativeLyricRow, at index: Int) {
@@ -368,13 +476,107 @@ final class TimedLyricScrollView: NSScrollView {
     }
 }
 
-private final class LyricReturnClock: @unchecked Sendable {
-    var timer: Timer?
-    func cancel() {
-        timer?.invalidate()
-        timer = nil
+/// Drives lyric scrolling with a VSync-locked critically damped spring (60Hz/120Hz ProMotion),
+/// falling back to a high-rate timer only in headless windows where display links do not tick.
+@MainActor
+private final class LyricScrollDriver: NSObject {
+    private var displayLink: CADisplayLink?
+    private var fallbackWatchdog: Timer?
+    private var fallbackTimer: Timer?
+    private var apply: ((CGFloat) -> Bool)?
+    private var current: CGFloat = 0
+    private var target: CGFloat = 0
+    private var velocity: CGFloat = 0
+    private var frequency: CGFloat = 11.5
+    private var startedAt: TimeInterval = 0
+    private var lastTickAt: TimeInterval = 0
+    private var receivedDisplayLinkFrame = false
+
+    var isAnimating: Bool { displayLink != nil || fallbackTimer != nil }
+
+    func animate(in view: NSView, from start: CGFloat, to destination: CGFloat, apply: @escaping (CGFloat) -> Bool) {
+        let wasAnimating = isAnimating
+        let previousDirection = target - current
+        let newDirection = destination - start
+        let preservedVelocity = wasAnimating && previousDirection * newDirection > 0 ? velocity : 0
+        cancel(resetVelocity: false)
+
+        current = start
+        target = destination
+        velocity = preservedVelocity
+        let distance = abs(destination - start)
+        let longBlend = min(1, max(0, (distance - 160) / 800))
+        frequency = 11.5 + longBlend * 6.0
+        startedAt = ProcessInfo.processInfo.systemUptime
+        lastTickAt = startedAt
+        receivedDisplayLinkFrame = false
+        self.apply = apply
+
+        let link = view.displayLink(target: self, selector: #selector(handleDisplayLink(_:)))
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+
+        let watchdog = Timer(timeInterval: 0.035, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.startFallbackIfNeeded() }
+        }
+        fallbackWatchdog = watchdog
+        RunLoop.main.add(watchdog, forMode: .common)
     }
-    deinit { timer?.invalidate() }
+
+    func cancel(resetVelocity: Bool = true) {
+        displayLink?.invalidate()
+        displayLink = nil
+        fallbackWatchdog?.invalidate()
+        fallbackWatchdog = nil
+        fallbackTimer?.invalidate()
+        fallbackTimer = nil
+        apply = nil
+        if resetVelocity { velocity = 0 }
+    }
+
+    @objc private func handleDisplayLink(_ link: CADisplayLink) {
+        if !receivedDisplayLinkFrame {
+            receivedDisplayLinkFrame = true
+            fallbackWatchdog?.invalidate()
+            fallbackWatchdog = nil
+            fallbackTimer?.invalidate()
+            fallbackTimer = nil
+        }
+        step(now: ProcessInfo.processInfo.systemUptime)
+    }
+
+    private func startFallbackIfNeeded() {
+        guard !receivedDisplayLinkFrame, isAnimating, fallbackTimer == nil else { return }
+        let timer = Timer(timeInterval: 1.0 / 120, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.step(now: ProcessInfo.processInfo.systemUptime)
+            }
+        }
+        fallbackTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func step(now: TimeInterval) {
+        guard let apply else { cancel(); return }
+        let dt = CGFloat(min(0.05, max(0, now - lastTickAt)))
+        lastTickAt = now
+        guard dt > 0 else { return }
+
+        let displacement = current - target
+        let adjustment = (velocity + frequency * displacement) * dt
+        let decay = exp(-frequency * dt)
+        current = target + (displacement + adjustment) * decay
+        velocity = (velocity - frequency * adjustment) * decay
+
+        let finished = (abs(current - target) < 0.45 && abs(velocity) < 4) || (now - startedAt > 0.95)
+        let output = finished ? target : current
+        guard apply(output) else { cancel(); return }
+        if finished { cancel() }
+    }
+
+    deinit {
+        MainActor.assumeIsolated { cancel() }
+    }
 }
 
 private func lyricTextAttributes(size: CGFloat, translation: Bool, centered: Bool) -> [NSAttributedString.Key: Any] {
@@ -383,7 +585,9 @@ private func lyricTextAttributes(size: CGFloat, translation: Bool, centered: Boo
     paragraph.lineSpacing = translation ? 4 : 6
     paragraph.lineBreakMode = .byWordWrapping
     return [
-        .font: NSFont.systemFont(ofSize: size, weight: translation ? .medium : .semibold), .paragraphStyle: paragraph,
+        .font: NSFont.systemFont(ofSize: size, weight: translation ? .medium : .semibold),
+        .paragraphStyle: paragraph,
+        .foregroundColor: NSColor.labelColor,
     ]
 }
 
@@ -414,6 +618,35 @@ private final class NativeLyricRow: NSView {
 
     required init?(coder: NSCoder) { nil }
     override var isFlipped: Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, alphaValue > 0 else { return nil }
+        let local = convert(point, from: superview)
+        guard bounds.contains(local) else { return nil }
+        for subview in subviews.reversed() {
+            if let hit = subview.hitTest(local) { return hit }
+        }
+        return nil
+    }
+
+    func containsText(at localPoint: NSPoint) -> Bool {
+        if let wordLine, wordLine.frame.contains(localPoint),
+           wordLine.containsText(at: wordLine.convert(localPoint, from: self))
+        {
+            return true
+        }
+        if let originalLabel, originalLabel.frame.contains(localPoint),
+           originalLabel.containsText(at: originalLabel.convert(localPoint, from: self))
+        {
+            return true
+        }
+        if let translation, translation.frame.contains(localPoint),
+           translation.containsText(at: translation.convert(localPoint, from: self))
+        {
+            return true
+        }
+        return false
+    }
 
     func place(in frame: CGRect, originalHeight: CGFloat) {
         let height = wordLine?.frame.height ?? originalLabel?.frame.height
@@ -452,54 +685,175 @@ private final class LyricDocument: NSView {
 private final class NativeLyricLabel: NSView {
     private let text: String
     private let translation: Bool
+    private let storage = NSTextStorage()
+    private let manager = NSLayoutManager()
+    private let container = NSTextContainer(size: NSSize(width: 1, height: CGFloat.greatestFiniteMagnitude))
+    private let baseInk = CALayer()
+    private let accentInk = CALayer()
+    private let glyphMask = CALayer()
     private var centered = true
     private var active = false
     private var canSeek = false
     private var action: (() -> Void)?
+    private var layoutWidth: CGFloat = 0
+    private var layoutCentered: Bool?
+    private var rasterizedScale: CGFloat = 0
+    private var rasterizedAppearance: NSAppearance.Name?
+    private var textLineRects: [NSRect] = []
+
+    override var isFlipped: Bool { true }
+    override var wantsUpdateLayer: Bool { true }
 
     init(text: String, translation: Bool) {
         self.text = text
         self.translation = translation
         super.init(frame: .zero)
+        wantsLayer = true
+        layer?.addSublayer(baseInk)
+        layer?.addSublayer(accentInk)
+        accentInk.isHidden = true
+        accentInk.mask = glyphMask
+        container.lineFragmentPadding = 0
+        manager.addTextContainer(container)
+        storage.addLayoutManager(manager)
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
         setAccessibilityLabel(text)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(systemColorsChanged), name: NSColor.systemColorsDidChangeNotification, object: nil
+        )
     }
 
+    @objc private func systemColorsChanged() { invalidateInk() }
+
     required init?(coder: NSCoder) { nil }
-    override var isFlipped: Bool { true }
 
     func configure(centered: Bool, active: Bool, canSeek: Bool, action: @escaping () -> Void) {
-        if self.centered != centered || self.active != active { needsDisplay = true }
-        if self.canSeek != canSeek {
+        let alignmentChanged = self.centered != centered
+        let activeChanged = self.active != active
+        if self.canSeek != canSeek || alignmentChanged {
             setAccessibilityEnabled(canSeek)
-            window?.invalidateCursorRects(for: self)
         }
         self.centered = centered
         self.active = active
         self.canSeek = canSeek
         self.action = action
+        if alignmentChanged {
+            layoutCentered = nil
+            invalidateInk()
+        } else if activeChanged {
+            needsDisplay = true
+        }
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        var attributes = lyricTextAttributes(size: translation ? 18 : 20, translation: translation, centered: centered)
-        attributes[.foregroundColor] =
-            active
-            ? NSColor.controlAccentColor
-            : NSColor.labelColor.withAlphaComponent(translation ? 0.48 : centered ? 0.62 : 0.42)
-        (text as NSString).draw(
-            with: bounds, options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: attributes)
+    override func layout() {
+        super.layout()
+        updateTextLayout(width: bounds.width)
     }
 
-    override func mouseDown(with event: NSEvent) { _ = accessibilityPerformPress() }
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        guard let window, rasterizedScale != 0, window.backingScaleFactor != rasterizedScale else { return }
+        invalidateInk()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        guard window != nil, let rasterizedAppearance else { return }
+        let match = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua])
+        if match != rasterizedAppearance { invalidateInk() }
+    }
+
+    private func invalidateInk() {
+        baseInk.contents = nil
+        glyphMask.contents = nil
+        accentInk.isHidden = true
+        needsDisplay = true
+    }
+
+    private func updateTextLayout(width: CGFloat) {
+        let resolvedWidth = max(1, width)
+        guard abs(layoutWidth - resolvedWidth) > 0.25 || layoutCentered != centered else { return }
+        layoutWidth = resolvedWidth
+        layoutCentered = centered
+        invalidateInk()
+        let attributes = lyricTextAttributes(size: translation ? 18 : 20, translation: translation, centered: centered)
+        storage.setAttributedString(NSAttributedString(string: text, attributes: attributes))
+        container.containerSize = NSSize(width: resolvedWidth, height: CGFloat.greatestFiniteMagnitude)
+        manager.ensureLayout(for: container)
+        textLineRects = lyricTightLineRects(storage: storage, manager: manager, container: container)
+    }
+
+    private func rasterize(rect: NSRect) -> CGImage? {
+        let scale = window?.backingScaleFactor ?? 2
+        rasterizedScale = scale
+        rasterizedAppearance = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua])
+        guard
+            let context = CGContext(
+                data: nil, width: max(1, Int(ceil(rect.width * scale))),
+                height: max(1, Int(ceil(rect.height * scale))), bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+        context.scaleBy(x: scale, y: scale)
+        context.translateBy(x: -rect.minX, y: rect.height)
+        context.scaleBy(x: 1, y: -1)
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
+            manager.drawGlyphs(forGlyphRange: manager.glyphRange(for: container), at: .zero)
+            NSGraphicsContext.restoreGraphicsState()
+        }
+        return context.makeImage()
+    }
+
+    override func updateLayer() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        updateTextLayout(width: bounds.width)
+        guard bounds.width > 0, storage.length > 0 else { return }
+        if baseInk.contents == nil {
+            let used = manager.usedRect(for: container)
+            let originX = max(0, min(bounds.width - 1, floor(used.minX - 4)))
+            let maxX = min(bounds.width, max(originX + 1, ceil(used.maxX + 4)))
+            let inkFrame = NSRect(
+                x: originX, y: 0, width: ceil(maxX - originX), height: max(1, ceil(used.height) + 2))
+            let localBounds = CGRect(origin: .zero, size: inkFrame.size)
+            baseInk.frame = inkFrame
+            accentInk.frame = inkFrame
+            glyphMask.frame = localBounds
+            baseInk.contents = rasterize(rect: inkFrame)
+            accentInk.backgroundColor = NSColor.controlAccentColor.cgColor
+        }
+        baseInk.opacity = translation ? 0.48 : (centered ? 0.62 : 0.42)
+        baseInk.isHidden = active
+        accentInk.isHidden = !active
+        glyphMask.contents = active ? baseInk.contents : nil
+    }
+
+    func containsText(at localPoint: NSPoint) -> Bool {
+        updateTextLayout(width: bounds.width)
+        return textLineRects.contains { $0.contains(localPoint) }
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, alphaValue > 0 else { return nil }
+        let local = convert(point, from: superview)
+        return containsText(at: local) ? self : nil
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        guard containsText(at: point) else {
+            super.mouseDown(with: event)
+            return
+        }
+        _ = accessibilityPerformPress()
+    }
 
     override func accessibilityPerformPress() -> Bool {
         guard canSeek else { return false }
         action?()
         return true
-    }
-
-    override func resetCursorRects() {
-        if canSeek { addCursorRect(bounds, cursor: .pointingHand) }
     }
 }

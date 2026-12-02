@@ -54,6 +54,9 @@ struct PlaybackQualitySegments: NSViewRepresentable {
             if view.width(forSegment: index) != 72 { view.setWidth(72, forSegment: index) }
         }
     }
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSSegmentedControl, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions(by: CGSize(width: CGFloat(max(titles.count, 1)) * 72, height: 36))
+    }
     @MainActor final class Coordinator: NSObject {
         var enabled: [Bool] = []
         var onSelection: ((Int) -> Void)?
@@ -77,6 +80,9 @@ struct PlaybackQualityScrollControl: NSViewRepresentable {
         view.onDismiss = onDismiss
         view.onStep = onStep
         view.isEnabled = isEnabled
+    }
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: PlaybackQualityScrollAnchor, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
     }
     static func dismantleNSView(_ view: PlaybackQualityScrollAnchor, coordinator: ()) {
         view.isEnabled = false

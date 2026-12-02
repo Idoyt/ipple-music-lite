@@ -37,6 +37,10 @@ private struct PlaybackBackdropSurface: NSViewRepresentable {
             artwork: artwork, viewport: viewport, cover: cover, expanded: isExpanded, reduceMotion: reduceMotion,
             onAnimationEnd: onAnimationEnd)
     }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NativePlaybackBackdrop, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
+    }
 }
 
 final class NativePlaybackBackdrop: NSView {

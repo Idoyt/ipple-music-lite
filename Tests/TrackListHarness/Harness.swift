@@ -88,6 +88,23 @@ private final class FixtureWindow: NSWindow {
             coordinator.parent = view
             coordinator.updateFollowing(previous: firstSong)
         }
+        if !baseline {
+            let id = tracks[180].id
+            let y = table.rect(ofRow: 180).minY + 7
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: y))
+            scroll.reflectScrolledClipView(scroll.contentView)
+            coordinator.scrollChanged()
+            var edited = view
+            edited.tracks.insert(SourceTrack(id: "new", title: "New", album: ""), at: 0)
+            host.rootView = edited
+            advance(0.05)
+            let delta = scroll.contentView.bounds.minY - table.rect(ofRow: 181).minY
+            precondition(edited.tracks[181].id == id && abs(delta - 7) < 1, "prepend moved the reading anchor")
+            host.rootView = view
+            advance(0.05)
+            precondition(abs(scroll.contentView.bounds.minY - y) < 1, "removal moved the reading anchor")
+            print("PASS inserting and removing a favorite preserves the same row and pixel offset")
+        }
         coordinator.animator.scroll(to: 200, in: table, animated: true)
         advance(0.05)
         coordinator.manualScroll()

@@ -4,6 +4,16 @@ public enum DiscoveryMode: String, Sendable {
     case recommendations, charts, chart, hotwords, suggestions
     case guessLike = "guess_like"
     case daily
+    case personalizedPlaylists = "personalized_playlists"
+
+    var homeLimit: Int? {
+        switch self {
+        case .recommendations, .personalizedPlaylists: 12
+        case .guessLike, .daily: 3
+        case .hotwords: 20
+        default: nil
+        }
+    }
 }
 
 public struct DiscoveryItem: Codable, Sendable, Equatable, Identifiable {
@@ -34,6 +44,35 @@ public struct SourceDiscovery: Codable, Sendable, Equatable {
     public var offset: Int
     public var limit: Int
     public var hasMore: Bool
+    /// QQ recommendation feed page to request next; the upstream does not expose a total.
+    public var nextPage: Int? = nil
+}
+
+struct CachedDiscovery: Sendable {
+    let page: SourceDiscovery
+    let checkedAt: Date
+}
+
+extension SourceDiscovery {
+    func isHomePage(for mode: DiscoveryMode, version: Int64) -> Bool {
+        guard offset == 0, limit == mode.homeLimit else { return false }
+        switch mode {
+        case .recommendations:
+            return !playlists.isEmpty || !charts.isEmpty || !albums.isEmpty || !tracks.isEmpty
+        case .personalizedPlaylists:
+            return sessionVersion == version && !playlists.isEmpty && playlists.count <= limit
+                && Set(playlists.map(\.id)).count == playlists.count
+                && (hasMore ? (2...4).contains(nextPage ?? 0) : nextPage == nil)
+        case .hotwords:
+            return !hotwords.isEmpty
+        case .guessLike, .daily:
+            return sessionVersion == version && !tracks.isEmpty && tracks.count <= limit
+                && Set(tracks.map(\.id)).count == tracks.count && (!hasMore || tracks.count == limit)
+                && (mode == .daily ? dateKey == QQRecommendationDay.key() : !hasMore)
+        default:
+            return false
+        }
+    }
 }
 
 extension MusicAPIClient {
@@ -89,12 +128,15 @@ extension MusicAPIClient {
     }
 
     public func discoverSource(
-        id: String, mode: DiscoveryMode, query: String = "", chartID: String? = nil, offset: Int = 0, limit: Int = 20
+        id: String, mode: DiscoveryMode, query: String = "", chartID: String? = nil, offset: Int = 0, limit: Int = 20,
+        allowsCachedFallback: Bool = true, page: Int? = nil
     ) async throws -> SourceDiscovery {
         var items: [URLQueryItem] = [
             .init(name: "mode", value: mode.rawValue), .init(name: "offset", value: String(offset)),
             .init(name: "limit", value: String(limit)),
         ]
+        if let page { items.append(.init(name: "page", value: String(page))) }
+        if !allowsCachedFallback { items.append(.init(name: "fresh", value: "1")) }
         if !query.isEmpty { items.append(.init(name: "q", value: query)) }
         if let chartID { items.append(.init(name: "chart_id", value: chartID)) }
         return try await request("GET", ["api", "v1", "sources", id, "discovery"], query: items)

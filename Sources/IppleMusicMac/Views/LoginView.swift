@@ -1,18 +1,52 @@
 import AppKit
+import ImageIO
+import QuartzCore
 import SwiftUI
 
 struct LoginView: View {
     @Environment(AppStore.self) private var store
 
     var body: some View {
-        GeometryReader { geometry in
-            ZStack {
-                LoginBackdrop()
-                ScrollView {
-                    panel.padding(24)
-                        .frame(maxWidth: .infinity, minHeight: geometry.size.height)
+        if store.isRestoringSession {
+            restoringView
+        } else {
+            GeometryReader { geometry in
+                ZStack {
+                    LoginBackdrop()
+                    ScrollView {
+                        panel.padding(24)
+                            .frame(maxWidth: .infinity, minHeight: geometry.size.height)
+                    }
+                    .scrollBounceBehavior(.basedOnSize).scrollIndicators(.hidden)
                 }
-                .scrollBounceBehavior(.basedOnSize).scrollIndicators(.hidden)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    /// Lightweight static splash while an already-signed-in session is being restored,
+    /// avoiding heavy offscreen blur/animation work that would be torn down moments later.
+    private var restoringView: some View {
+        ZStack {
+            LinearGradient(
+                colors: [
+                    Color(nsColor: .controlAccentColor).opacity(0.055), Color(nsColor: .windowBackgroundColor),
+                ],
+                startPoint: .topLeading, endPoint: .bottomTrailing
+            )
+            .ignoresSafeArea()
+            VStack(spacing: 14) {
+                Image(nsImage: NSApplication.shared.applicationIconImage)
+                    .renderingMode(.original)
+                    .resizable().scaledToFit()
+                    .frame(width: 56, height: 56)
+                    .accessibilityHidden(true)
+                Text("Ipple Music")
+                    .font(.system(size: 20, weight: .semibold, design: .rounded))
+                    .accessibilityAddTraits(.isHeader).accessibilityIdentifier("login.title")
+                Text("正在恢复登录…")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .accessibilityIdentifier("login.restoring")
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -41,10 +75,7 @@ struct LoginView: View {
             TypewriterTitle(text: "欢迎回来")
                 .font(.system(size: 28, weight: .bold, design: .rounded))
                 .padding(.top, 8)
-            if store.isRestoringSession {
-                ProgressView("正在恢复登录…")
-                    .controlSize(.small).accessibilityIdentifier("login.restoring")
-            } else if store.settings.pendingLocalLogout != nil {
+            if store.settings.pendingLocalLogout != nil {
                 Text("本机退出清理尚未完成。").font(.callout)
                 Button("重试清理") { Task { await store.finishLocalLogout() } }
                     .disabled(store.isSigningIn)
@@ -108,68 +139,160 @@ private struct TypewriterTitle: View {
 
 private struct LoginBackdrop: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var artwork = LoginArtwork()
-    @State private var drifting = false
-
-    private var moving: Bool { drifting && !reduceMotion }
+    @State private var wallImage: CGImage?
 
     var body: some View {
-        let images = artwork.images
-        GeometryReader { geometry in
-            let side = max(geometry.size.width / 4, geometry.size.height / 3) + 70
-            ZStack {
-                Color(red: 0.09, green: 0.12, blue: 0.14)
-                if !images.isEmpty {
-                    Canvas { context, _ in
-                        for row in 0..<3 {
-                            for column in 0..<4 {
-                                let image = Image(nsImage: images[(row * 4 + column) % images.count])
-                                let tile = CGRect(
-                                    x: CGFloat(column) * (side + 18), y: CGFloat(row) * (side + 18),
-                                    width: side, height: side)
-                                context.draw(image, in: tile)
-                            }
-                        }
-                    }
-                    .frame(width: side * 4 + 54, height: side * 3 + 36)
-                    .blur(radius: 13)
-                    .animation(reduceMotion ? nil : .easeInOut(duration: 18).repeatForever(autoreverses: true)) {
-                        wall in
-                        wall.scaleEffect(moving ? 1.08 : 1.0)
-                            .rotationEffect(.degrees(moving ? -7 : -12))
-                            .offset(x: moving ? 38 : -38, y: moving ? -28 : 28)
-                    }
-                    .position(x: geometry.size.width / 2, y: geometry.size.height / 2)
-                }
-                Color.black.opacity(0.38)
-                LinearGradient(
-                    colors: [.black.opacity(0.10), .clear, .black.opacity(0.32)],
-                    startPoint: .topLeading, endPoint: .bottomTrailing)
-            }
-            .frame(width: geometry.size.width, height: geometry.size.height).clipped()
+        ZStack {
+            Color(red: 0.09, green: 0.12, blue: 0.14)
+            LoginBackdropSurface(image: wallImage, animates: !reduceMotion)
+            Color.black.opacity(0.38)
+            LinearGradient(
+                colors: [.black.opacity(0.10), .clear, .black.opacity(0.32)],
+                startPoint: .topLeading, endPoint: .bottomTrailing)
         }
         .ignoresSafeArea().accessibilityHidden(true).allowsHitTesting(false)
-        .onAppear { drifting = true }
+        .task {
+            guard wallImage == nil else { return }
+            let image = await Task.detached(priority: .utility) {
+                autoreleasepool { renderBlurredLoginWall() }
+            }.value
+            guard !Task.isCancelled else { return }
+            wallImage = image
+        }
     }
 }
 
-@MainActor
-private final class LoginArtwork {
-    // State keeps one lazy owner while the backdrop is visible. Leaving login releases
-    // its decoded covers instead of keeping them in a process-wide static array.
-    lazy var images: [NSImage] = {
-        #if SWIFT_PACKAGE
-            let bundle = Bundle.module
-        #else
-            let bundle = Bundle.main
-        #endif
-        return (1...8).compactMap { index in
-            let name = String(format: "cover-%02d", index)
-            guard
-                let url = bundle.url(forResource: name, withExtension: "png", subdirectory: "LoginCovers")
-                    ?? bundle.url(forResource: name, withExtension: "png")
-            else { return nil }
-            return NSImage(contentsOf: url)
-        }.shuffled()
-    }()
+/// Animates a single pre-blurred CGImage on a CoreAnimation layer so the login wall drifts
+/// smoothly on the GPU without triggering per-frame SwiftUI layout or constraint passes.
+private struct LoginBackdropSurface: NSViewRepresentable {
+    var image: CGImage?
+    var animates: Bool
+
+    func makeNSView(context: Context) -> LoginBackdropLayerView { LoginBackdropLayerView() }
+
+    func updateNSView(_ view: LoginBackdropLayerView, context: Context) {
+        view.update(image: image, animates: animates)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: LoginBackdropLayerView, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
+    }
+}
+
+private final class LoginBackdropLayerView: NSView {
+    private let wallLayer = CALayer()
+    private var currentImage: CGImage?
+    private var animates = false
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.masksToBounds = true
+        wallLayer.contentsGravity = .resizeAspectFill
+        layer?.addSublayer(wallLayer)
+        setAccessibilityElement(false)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        // Oversize so rotation (-12..-7 deg) and translation (+-38, +-28) never expose edges.
+        let oversized = bounds.insetBy(dx: -bounds.width * 0.22 - 60, dy: -bounds.height * 0.22 - 60)
+        wallLayer.bounds = CGRect(origin: .zero, size: oversized.size)
+        wallLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
+        CATransaction.commit()
+    }
+
+    func update(image: CGImage?, animates: Bool) {
+        if currentImage !== image {
+            currentImage = image
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            wallLayer.contents = image
+            CATransaction.commit()
+        }
+        if self.animates != animates || (animates && currentImage != nil && wallLayer.animation(forKey: "drift") == nil) {
+            self.animates = animates
+            applyMotion()
+        }
+    }
+
+    private func applyMotion() {
+        wallLayer.removeAnimation(forKey: "drift")
+        let rest = CATransform3DRotate(CATransform3DIdentity, -12 * .pi / 180, 0, 0, 1)
+        guard animates, currentImage != nil else {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            wallLayer.transform = rest
+            CATransaction.commit()
+            return
+        }
+        var from = CATransform3DMakeTranslation(-38, 28, 0)
+        from = CATransform3DRotate(from, -12 * .pi / 180, 0, 0, 1)
+        var to = CATransform3DMakeTranslation(38, -28, 0)
+        to = CATransform3DRotate(to, -7 * .pi / 180, 0, 0, 1)
+        to = CATransform3DScale(to, 1.08, 1.08, 1)
+
+        wallLayer.transform = from
+        let drift = CABasicAnimation(keyPath: "transform")
+        drift.fromValue = NSValue(caTransform3D: from)
+        drift.toValue = NSValue(caTransform3D: to)
+        drift.duration = 18
+        drift.autoreverses = true
+        drift.repeatCount = .infinity
+        drift.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        wallLayer.add(drift, forKey: "drift")
+    }
+}
+
+private func renderBlurredLoginWall() -> CGImage? {
+    #if SWIFT_PACKAGE
+        let bundle = Bundle.module
+    #else
+        let bundle = Bundle.main
+    #endif
+    let covers: [CGImage] = (1...8).compactMap { index in
+        let name = String(format: "cover-%02d", index)
+        guard
+            let url = bundle.url(forResource: name, withExtension: "png", subdirectory: "LoginCovers")
+                ?? bundle.url(forResource: name, withExtension: "png"),
+            let source = CGImageSourceCreateWithURL(url as CFURL, nil)
+        else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(
+            source, 0,
+            [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 160,
+            ] as CFDictionary)
+    }.shuffled()
+    guard !covers.isEmpty else { return nil }
+
+    let tile: CGFloat = 152
+    let gap: CGFloat = 8
+    let width = Int(tile * 4 + gap * 3)
+    let height = Int(tile * 3 + gap * 2)
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+    guard let context = CGContext(
+        data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+        space: colorSpace, bitmapInfo: bitmapInfo)
+    else { return nil }
+    context.setFillColor(red: 0.09, green: 0.12, blue: 0.14, alpha: 1)
+    context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    for row in 0..<3 {
+        for column in 0..<4 {
+            let rect = CGRect(
+                x: CGFloat(column) * (tile + gap), y: CGFloat(row) * (tile + gap),
+                width: tile, height: tile)
+            context.draw(covers[(row * 4 + column) % covers.count], in: rect)
+        }
+    }
+    guard let collage = context.makeImage() else { return nil }
+    return fastBlurredCGImage(collage, maxDimension: max(width, height), kernelWidth: 21) ?? collage
 }

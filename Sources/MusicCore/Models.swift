@@ -880,17 +880,19 @@ public struct SourceAlbum: Codable, Sendable, Equatable, Identifiable {
     public var id: String
     public var name: String?
     public var title: String?
+    public var description: String?
     public var artist: String?
     public var coverID: String?
     public var tracks: [SourceTrack]?
 
     public init(
         id: String, name: String? = nil, title: String? = nil, artist: String? = nil, coverID: String? = nil,
-        tracks: [SourceTrack]? = nil
+        description: String? = nil, tracks: [SourceTrack]? = nil
     ) {
         self.id = id
         self.name = name
         self.title = title
+        self.description = description
         self.artist = artist
         self.coverID = coverID
         self.tracks = tracks
@@ -900,6 +902,7 @@ public struct SourceAlbum: Codable, Sendable, Equatable, Identifiable {
         case id
         case name
         case title
+        case description
         case artist
         case coverID = "coverId"
         case tracks

@@ -4,12 +4,14 @@ BUILD_DIR := .local/player-build
 APP := $(BUILD_DIR)/Build/Products/Debug/Ipple Music.app
 .DEFAULT_GOAL := mac-build
 
-.PHONY: mac-build mac-run mac-test mac-package
-mac-build:
+.PHONY: mac-build mac-build-only mac-run mac-test mac-package
+mac-build: mac-build-only
+	xcrun swift scripts/restart-mac.swift "$(APP)"
+
+mac-build-only:
 	xcrun xcodebuild -quiet -project IppleMusicMac.xcodeproj -scheme IppleMusicMac -configuration Debug -destination 'platform=macOS' -derivedDataPath "$(BUILD_DIR)" build
 
 mac-run: mac-build
-	open "$(APP)"
 
 mac-package:
 	xcrun xcodebuild -quiet -project IppleMusicMac.xcodeproj -scheme IppleMusicMac -configuration Release -destination 'platform=macOS,arch=$(shell uname -m)' -derivedDataPath "$(BUILD_DIR)" build

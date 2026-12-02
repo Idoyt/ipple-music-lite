@@ -5,4 +5,4 @@ jobs:
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
-      - run: make mac-test qq-test mac-build
+      - run: make mac-test qq-test mac-build-only

@@ -74,6 +74,10 @@ struct PlaybackDetailHost<Content: View>: NSViewRepresentable {
         if view.isHidden == isPresented { view.isHidden = !isPresented }
     }
 
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSHostingView<Content>, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
     static func dismantleNSView(_ view: NSHostingView<Content>, coordinator: Coordinator) {
         if let monitor = coordinator.keyMonitor { NSEvent.removeMonitor(monitor) }
         coordinator.keyMonitor = nil
@@ -112,13 +116,18 @@ struct PlaybackDetailView: View {
                     let commentsVisible = showComments && presentation.isPresented && commentBinding != nil
                     let commentWidth = min(400, geometry.size.width * 0.38)
                     let reservedWidth = commentsVisible ? commentWidth + 1 : 0
+                    let dismissComments: () -> Void = {
+                        if showComments { showComments = false }
+                    }
                     ZStack {
                         PlaybackLyricsSlideHost(
                             identity: identity, snapshot: lyrics, reservedWidth: reservedWidth,
-                            isPresented: presentation.isPresented, animate: !reduceMotion
+                            isPresented: presentation.isPresented, animate: !reduceMotion,
+                            onBackgroundClick: dismissComments
                         ) {
                             PlaybackDetailLyrics(
-                                content: lyrics, identity: identity, presentation: presentation, onRetry: onRetryLyrics
+                                content: lyrics, identity: identity, presentation: presentation,
+                                onRetry: onRetryLyrics, onBackgroundClick: dismissComments
                             )
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .environment(store)
@@ -132,8 +141,7 @@ struct PlaybackDetailView: View {
                                 PlaybackCommentsPanel(
                                     model: comments, api: store.api, binding: binding,
                                     trackTitle: store.player.currentTrack?.title ?? "",
-                                    identity: identity,
-                                    onClose: { showComments = false })
+                                    identity: identity)
                                     .id(identity)
                                     .frame(width: commentWidth)
                             }
@@ -154,13 +162,18 @@ struct PlaybackDetailView: View {
         }
         .padding(.horizontal, 28).padding(.top, 6).padding(.bottom, 20)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // This page has its own NSHostingView, with its own window safe area.
+        .ignoresSafeArea(.container, edges: .top)
         .environment(\.colorScheme, .dark)
         .tint(Color(nsColor: .controlAccentColor))
-        .task(id: "\(identity):\(presentation.isPresented)") {
+        .task(id: "\(identity):\(presentation.isPresented):\(showComments)") {
             comments.prepare(identity: identity)
-            if presentation.isPresented, let binding = commentBinding {
-                await comments.loadInitial(api: store.api, binding: binding)
+            guard presentation.isPresented, let binding = commentBinding else { return }
+            if !showComments {
+                do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
             }
+            guard !Task.isCancelled else { return }
+            await comments.loadInitial(api: store.api, binding: binding)
         }
         .sheet(isPresented: $showQueue) {
             VStack(spacing: 0) {
@@ -203,8 +216,9 @@ struct PlaybackDetailView: View {
                     HStack(spacing: 8) {
                         if player.currentTrack != nil {
                             PlaybackQualityControl(
-                                player: player, isActive: presentation.isPresented && !volumeExpanded,
-                                onVisibilityChange: { qualityExpanded = $0 }).id(identity)
+                                player: player, trackIdentity: identity,
+                                isActive: presentation.isPresented && !volumeExpanded,
+                                onVisibilityChange: { qualityExpanded = $0 })
                                 .opacity(volumeExpanded ? 0 : 1)
                                 .allowsHitTesting(!volumeExpanded).accessibilityHidden(volumeExpanded)
                             PlaybackCommentsControl(
@@ -215,6 +229,13 @@ struct PlaybackDetailView: View {
                         PlaybackVolumeControl(
                             compact: false, identifier: "player-details", isActive: presentation.isPresented && !qualityExpanded,
                             onVisibilityChange: { volumeExpanded = $0 })
+                        if let track = player.currentTrack {
+                            TrackShareButton(
+                                payload: TrackSharePayload(track: track, sources: store.sources),
+                                identifier: "player-details.share",
+                                onNotice: { store.notice = $0 }
+                            )
+                        }
                         if !player.isPersonalRadio {
                             Button {
                                 showQueue = true
@@ -286,6 +307,7 @@ private struct PlaybackDetailLyrics: View {
     let identity: String
     let presentation: PlaybackDetailPresentation
     let onRetry: () -> Void
+    var onBackgroundClick: (() -> Void)? = nil
 
     var body: some View {
         let presentationReady = presentation.isPresented
@@ -294,21 +316,26 @@ private struct PlaybackDetailLyrics: View {
             let player = store.player
             SynchronizedLyricsView(
                 timeline: timeline,
+                trackIdentity: identity,
                 position: presentationReady ? player.lyricPresentationPosition : presentation.standbyPosition,
                 canSeek: player.canSeek, centered: true,
                 onSeek: { player.seek(to: $0) }, isPlaying: presentationReady && player.isPlaying,
                 playbackClock: { player.lyricPlaybackPosition() },
                 playbackClockID: presentationReady ? player.lyricClockID : nil,
                 observeCueStarts: presentationReady ? player.observeLyricBoundaries : nil,
-                isPresented: presentationReady
+                isPresented: presentationReady,
+                onBackgroundClick: onBackgroundClick
             )
-            .id(identity)
         case .failed:
             lyricsUnavailable("暂时无法加载歌词")
         case .unavailable:
             lyricsUnavailable("这首歌暂时没有歌词")
         case .loading:
-            if presentationReady { LyricsLoadingIndicator().id(identity) }
+            if presentationReady {
+                LyricsLoadingIndicator().id(identity)
+                    .contentShape(Rectangle())
+                    .onTapGesture { onBackgroundClick?() }
+            }
         }
     }
 
@@ -317,6 +344,10 @@ private struct PlaybackDetailLyrics: View {
             Label(title, systemImage: "text.quote")
         } actions: {
             Button("重试", action: onRetry).accessibilityIdentifier("player-details.lyrics-retry")
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background {
+            Color.clear.contentShape(Rectangle()).onTapGesture { onBackgroundClick?() }
         }
     }
 }

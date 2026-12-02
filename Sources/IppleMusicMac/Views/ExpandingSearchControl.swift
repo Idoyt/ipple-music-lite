@@ -38,7 +38,7 @@ struct ExpandingSearchControl<Results: View>: View {
             .frame(width: inputWidth)
             .frame(width: reservesInputSpace ? inputWidth : 0, alignment: .trailing)
             .opacity(showsInput ? 1 : 0)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.1), value: showsInput)
+            .animation(reduceMotion ? nil : .easeOut(duration: showsInput ? 0.08 : 0.1), value: showsInput)
             .clipped()
             .allowsHitTesting(showsInput)
             .accessibilityHidden(!showsInput)
@@ -60,7 +60,7 @@ struct ExpandingSearchControl<Results: View>: View {
             Color.clear
                 .frame(width: buttonSize + (extendsGlass ? inputWidth : 0), height: buttonSize)
                 .modifier(SearchGlass(shape: .capsule))
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: extendsGlass)
+                .animation(reduceMotion ? nil : .easeOut(duration: extendsGlass ? 0.16 : 0.22), value: extendsGlass)
         }
         // Commit toolbar layout without animating its contents. Only the trailing-anchored
         // glass and input opacity animate; the search icon retains its size and position.
@@ -75,11 +75,11 @@ struct ExpandingSearchControl<Results: View>: View {
                 reservesInputSpace = true
                 do { try await Task.sleep(for: .milliseconds(reduceMotion ? 0 : 16)) } catch { return }
                 extendsGlass = true
-                do { try await Task.sleep(for: .milliseconds(reduceMotion ? 0 : 120)) } catch { return }
+                do { try await Task.sleep(for: .milliseconds(reduceMotion ? 0 : 80)) } catch { return }
                 showsInput = true
-                do { try await Task.sleep(for: .milliseconds(reduceMotion ? 0 : 100)) } catch { return }
-                guard !Task.isCancelled else { return }
                 focused = true
+                do { try await Task.sleep(for: .milliseconds(reduceMotion ? 0 : 80)) } catch { return }
+                guard !Task.isCancelled else { return }
                 showsResults = true
             } else {
                 showsResults = false
@@ -142,15 +142,23 @@ private struct SearchGlass: ViewModifier {
     enum Shape { case capsule, panel }
     var shape: Shape
     func body(content: Content) -> some View {
-        if #available(macOS 26.0, *) {
-            if shape == .capsule {
+        switch shape {
+        case .capsule:
+            if #available(macOS 26.0, *) {
                 content.glassEffect(.regular.interactive(), in: Capsule())
             } else {
-                content.glassEffect(.regular, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                content.background(.regularMaterial, in: Capsule())
             }
-        } else {
-            if shape == .capsule { content.background(.regularMaterial, in: Capsule()) }
-            else { content.background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous)) }
+        case .panel:
+            let outline = RoundedRectangle(cornerRadius: 20, style: .continuous)
+            Group {
+                if #available(macOS 26.0, *) {
+                    content.glassEffect(.regular, in: outline)
+                } else {
+                    content.background(.regularMaterial, in: outline)
+                }
+            }
+            .clipShape(outline)
         }
     }
 }
@@ -166,7 +174,10 @@ private struct SearchResultsPanel<Content: View>: NSViewRepresentable {
         view.onDismiss = onDismiss
         view.reduceMotion = reduceMotion
         view.update(content: AnyView(content().frame(maxWidth: .infinity, maxHeight: .infinity)
-            .modifier(SearchGlass(shape: .panel)).padding(8)), presented: isPresented)
+            .modifier(SearchGlass(shape: .panel))), presented: isPresented)
+    }
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: SearchPanelAnchor, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
     }
     static func dismantleNSView(_ view: SearchPanelAnchor, coordinator: ()) { view.close() }
 }
@@ -205,7 +216,8 @@ final class SearchPanelAnchor: NSView {
                             backing: .buffered, defer: false)
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        panel.hasShadow = false
+        // AppKit draws this outside the window bounds, following the rounded content's alpha.
+        panel.hasShadow = true
         panel.hidesOnDeactivate = true
         panel.isReleasedWhenClosed = false
         panel.becomesKeyOnlyIfNeeded = true
@@ -255,12 +267,20 @@ final class SearchPanelAnchor: NSView {
         guard let panel, let window, let screen = window.screen else { return }
         let anchor = window.convertToScreen(convert(bounds, to: nil))
         let available = screen.visibleFrame
-        let width = min(400.0, available.width - 16)
-        let height = min(440.0, max(160, anchor.minY - available.minY - 12))
-        let x = min(max(available.minX + 8, anchor.maxX - width + 8), available.maxX - width - 8)
-        let y = max(available.minY + 8, anchor.minY - height - 2)
+        let screenMargin: CGFloat = 16
+        let fieldGap: CGFloat = 10
+        let width = min(384, available.width - 2 * screenMargin)
+        let height = min(424, max(144, anchor.minY - available.minY - screenMargin - fieldGap))
+        let x = min(max(available.minX + screenMargin, anchor.maxX - width), available.maxX - screenMargin - width)
+        let y = max(available.minY + screenMargin, anchor.minY - fieldGap - height)
         let frame = NSRect(x: x, y: y, width: width, height: height)
-        if panel.frame != frame { panel.setFrame(frame, display: true) }
+        guard panel.frame != frame else { return }
+        let resized = panel.frame.size != frame.size
+        panel.setFrame(frame, display: true)
+        if resized {
+            host?.layoutSubtreeIfNeeded()
+            panel.invalidateShadow()
+        }
     }
 
     func close() {

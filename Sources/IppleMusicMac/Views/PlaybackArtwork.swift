@@ -89,6 +89,14 @@ extension AppStore {
             coverID: coverID, revision: mediaCache.token())
     }
 
+    func cachedCoverImage(
+        sourceID: String, coverID: String, maximumPixelSize: Int,
+        timing: DecodedCoverCache.DecodeTiming = .immediate
+    ) -> DecodedCoverBitmap? {
+        let identity = coverIdentity(sourceID: sourceID, coverID: coverID)
+        return DecodedCoverCache.shared.cachedImage(for: identity, maximumPixelSize: maximumPixelSize, timing: timing)
+    }
+
     func coverImage(
         sourceID: String, coverID: String, maximumPixelSize: Int,
         timing: DecodedCoverCache.DecodeTiming = .immediate

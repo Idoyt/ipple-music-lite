@@ -116,7 +116,9 @@ private struct Harness {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [Loader.self]
         let api = try MusicAPIClient(testFixtureURL: URL(string: "http://127.0.0.1:8080")!, configuration: config)
-        return (QQFavoritesCollections(client: api, sourceID: "qq"), fixture)
+        let source = SourceConnection(id: "qq", ownerID: "fixture", name: "QQ", kind: "qq", baseURL: "local:",
+                                      enabled: true, state: "active", version: 9)
+        return (QQFavoritesCollections(client: api, source: source), fixture)
     }
 
     static func main() async throws {
@@ -205,12 +207,11 @@ private struct Harness {
             try require(songs.failure == nil, "explicit retry did not continue from the saved cursor")
             songs.trackScroll.origin = CGPoint(x: 0, y: 800)
             songs.refresh()
-            try await wait { !songs.loading }
-            try require(
-                songs.tracks.count == 50 && songs.cursor.nextOffset == 50, "explicit refresh did not reset pages")
-            try require(songs.trackScroll.origin == nil, "explicit refresh retained obsolete scroll state")
+            try await wait { fixture.recorded.count == 5 }
+            try require(songs.tracks.count == 100 && songs.cursor.nextOffset == 100, "explicit refresh lost pages")
+            try require(songs.trackScroll.origin?.y == 800, "explicit refresh moved the viewport")
             collections.cancelPendingRequests()
-            print("PASS failures stay cached until retry and only explicit refresh resets content")
+            print("PASS failures stay cached until retry and explicit refresh preserves content")
         }
         do {
             let (collections, fixture) = try setup()
@@ -301,58 +302,42 @@ private struct Harness {
             try await wait { songs.tracks.count == 100 && !songs.loadingMore }
             songs.trackScroll.origin = CGPoint(x: 0, y: 900)
             songs.followingPlayback = false
-            let scroll = songs.trackScroll
+            let saved = songs.tracks
             fixture.hold = "favorites:0"
-            songs.invalidate()
+            songs.activate(now: .distantFuture)
             try await wait { fixture.isHeld }
-            try require(
-                songs.tracks.count == 100 && songs.trackScroll === scroll && songs.trackScroll.origin?.y == 900,
-                "favorite invalidation cleared loaded content or scroll position")
-            fixture.release(kind: "favorites", offset: 0)
-            try await wait { !songs.loadingMore && songs.cursor.nextOffset == 100 }
-            try require(
-                fixture.recorded == ["favorites:0", "favorites:50", "favorites:0", "favorites:50"],
-                "favorite reload did not replace the same loaded window")
-            try require(
-                songs.tracks.count == 100 && !songs.followingPlayback && songs.trackScroll === scroll,
-                "favorite reload reset manual follow or native scroll state")
+            try require(songs.tracks == saved && !songs.loading && !songs.loadingMore, "background check flashed a spinner")
             songs.deactivate()
-            let requests = fixture.recorded.count
-            songs.invalidate()
-            try require(fixture.recorded.count == requests, "hidden collection refetched immediately")
             songs.activate()
-            try await wait { !songs.loadingMore && fixture.recorded.count == requests + 2 }
+            fixture.release(kind: "favorites", offset: 0)
+            try await Task.sleep(for: .milliseconds(60))
+            try require(fixture.recorded == ["favorites:0", "favorites:50", "favorites:0"], "unchanged head refetched tail")
+            let new = SourceTrack(id: "new", title: "New", album: "")
+            songs.applyFavorite(new, liked: true)
+            try require(songs.tracks.first == new && songs.cursor.nextOffset == 101 && songs.cursor.total == 126, "addition lost boundary")
+            songs.deactivate()
+            songs.applyFavorite(new, liked: false)
+            songs.activate()
+            try require(songs.tracks == saved && songs.cursor.nextOffset == 100 && songs.cursor.total == 125, "removal lost boundary")
+            try require(songs.trackScroll.origin?.y == 900 && !songs.followingPlayback, "edits disturbed reading position")
+            try require(fixture.recorded.count == 3, "membership edit triggered a page request")
             collections.cancelPendingRequests()
-            print("PASS favorite changes refresh loaded windows without clearing content, scroll or manual follow")
+            print("PASS background head checks coalesce, and local favorite edits preserve the loaded window")
         }
         do {
             let (collections, fixture) = try setup()
             let songs = collections.songs
             songs.activate()
             try await wait { songs.tracks.count == 50 }
-            songs.requestMore()
-            try await wait { songs.tracks.count == 100 && !songs.loadingMore }
             fixture.failure = "favorites:0"
-            songs.invalidate()
-            try await wait { songs.failure != nil && !songs.loadingMore }
-            try require(songs.tracks.count == 100, "failed favorite reload discarded content")
-            songs.retryMore()
-            try await wait { songs.failure == nil && !songs.loadingMore }
-            try require(
-                fixture.recorded.suffix(2) == ["favorites:0", "favorites:50"], "retry skipped stale loaded pages")
-            fixture.hold = "favorites:0"
-            songs.invalidate()
-            try await wait { fixture.isHeld }
-            songs.deactivate()
-            songs.cancelPendingRequest()
-            fixture.release(kind: "favorites", offset: 0)
-            songs.activate()
-            try await wait { !songs.loadingMore }
-            try require(
-                fixture.recorded.suffix(2) == ["favorites:0", "favorites:50"] && songs.tracks.count == 100,
-                "cancelled invalidation was lost when the collection reopened")
+            songs.activate(now: .distantFuture)
+            try await wait { fixture.recorded.count == 2 }
+            try await Task.sleep(for: .milliseconds(30))
+            try require(songs.tracks.count == 50 && songs.failure == nil, "background failure replaced the list")
+            songs.requestMore()
+            try await wait { songs.tracks.count == 100 }
             collections.cancelPendingRequests()
-            print("PASS failed or interrupted favorite refresh retries the loaded window when resumed")
+            print("PASS a transient background failure keeps loaded rows and pagination usable")
         }
         print("Favorites state regression harness: 9/9 passed")
     }

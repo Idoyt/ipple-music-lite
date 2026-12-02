@@ -27,7 +27,27 @@ function fixture(session, options = {}) {
         assert.equal(payload.comm.authst, session.key);
         const op = payload.favorite;
         let data;
-        if (op.method === 'IsSongFanByMid') {
+        if (op.method === 'IsPlaylistFan') {
+            assert.deepEqual(op.param, { v_tid: [456789] });
+            data = { m_fan: { '456789': options.missing ? null : options.unconfirmed ? false : liked } };
+        } else if (op.module === 'music.musicasset.PlaylistFavWrite') {
+            assert.ok(signed);
+            assert.deepEqual(op.param, { uin: session.uin, v_playlistId: [456789] });
+            writes++;
+            liked = op.method === 'FavPlaylist';
+            data = { result: 0, v_failedPlaylistId: options.partial ? [456789] : [] };
+        } else if (op.method === 'IsAlbumFan') {
+            const read = decorated.data.favorite;
+            assert.equal(read.module, 'music.musicasset.AlbumFavRead');
+            assert.deepEqual(read.param, { uin: Number(session.uin), v_albumMid: ['albumMid'] });
+            data = { m_fan: { albumMid: options.missing ? null : options.unconfirmed ? false : liked } };
+        } else if (op.module === 'music.musicasset.AlbumFavWrite') {
+            assert.ok(signed);
+            assert.deepEqual(op.param, { uin: session.uin, v_albumMid: ['albumMid'] });
+            writes++;
+            liked = op.method === 'FavAlbum';
+            data = { result: 0, v_failedAlbumId: [], v_failedAlbumMid: options.partial ? ['albumMid'] : [] };
+        } else if (op.method === 'IsSongFanByMid') {
             data = { m_fan: Object.fromEntries(op.param.v_songMid.map(id => [id, options.missing ? null : options.unconfirmed ? false : liked])) };
         } else if (op.method === 'get_song_detail_yqq') {
             details++;
@@ -82,4 +102,44 @@ test('anonymous and invalid mutations do not reach QQ', async () => {
         await assert.rejects(favorites.set(axios, session, input), e => e.state === 'invalid');
     }
     await assert.rejects(favorites.check(axios, { cookie: '', uin: '0' }, ['mid1']), e => e.state === 'expired');
+});
+
+test('album favorites use the album account API, skip redundant writes and confirm changes', async () => {
+    const session = sessions.parse('uin=12345; qm_keyst=fixture');
+    await sessions.storage.run(session, async () => {
+        const f = fixture(session);
+        const album = (enabled) => favorites.albumFavorite(f.axios, session, { album_id: 'albumMid', enabled });
+        assert.deepEqual(await album(), { liked: false });
+        assert.deepEqual(await album(true), { liked: true });
+        assert.deepEqual(await album(true), { liked: true });
+        assert.deepEqual(await album(false), { liked: false });
+        assert.deepEqual(f.counts(), { writes: 2, details: 0 });
+        for (const options of [{ missing: true }, { partial: true }, { unconfirmed: true }, { reject: true }]) {
+            const failed = fixture(session, options);
+            await assert.rejects(favorites.albumFavorite(failed.axios, session, { album_id: 'albumMid', enabled: true }),
+                error => error.state === 'unavailable');
+        }
+    });
+});
+
+test('playlist favorites sign account-owned writes, confirm state and reject partial success', async () => {
+    const session = sessions.parse('uin=12345; qm_keyst=fixture');
+    await sessions.storage.run(session, async () => {
+        const f = fixture(session);
+        const change = (enabled) => favorites.playlistFavorite(f.axios, session, { playlist_id: '456789', enabled });
+        assert.deepEqual(await change(), { liked: false });
+        assert.deepEqual(await change(true), { liked: true });
+        assert.deepEqual(await change(true), { liked: true });
+        assert.deepEqual(await change(false), { liked: false });
+        assert.deepEqual(f.counts(), { writes: 2, details: 0 });
+        for (const options of [{ missing: true }, { partial: true }, { unconfirmed: true }, { reject: true }]) {
+            await assert.rejects(favorites.playlistFavorite(fixture(session, options).axios, session,
+                { playlist_id: '456789', enabled: true }), error => error.state === 'unavailable');
+        }
+        for (const id of ['0', '9007199254740993', 'abc', '../456789']) {
+            await assert.rejects(favorites.playlistFavorite(f.axios, session, { playlist_id: id, enabled: true }),
+                error => error.state === 'invalid');
+        }
+        assert.deepEqual(f.counts(), { writes: 2, details: 0 });
+    });
 });

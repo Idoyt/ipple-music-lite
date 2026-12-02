@@ -30,6 +30,11 @@ public struct LyricCue: Sendable, Equatable, Identifiable {
 
 /// Parses line-timed LRC once; playback lookups use an upper-bound search.
 public struct LyricsTimeline: Sendable, Equatable {
+    private static let timestampRegex = try! NSRegularExpression(pattern: #"^\[(\d{1,4}):([0-5]?\d)(?:[.:](\d{1,3}))?\]"#)
+    private static let offsetTagRegex = try! NSRegularExpression(pattern: #"^\[offset:\s*([+-]?\d+)\s*\]$"#, options: .caseInsensitive)
+    private static let metadataRegex = try! NSRegularExpression(pattern: #"^\[[A-Za-z][A-Za-z0-9_-]*:.*\]$"#)
+    private static let wordTagRegex = try! NSRegularExpression(pattern: #"<\d{1,4}:[0-5]?\d(?:[.:]\d{1,3})?>"#)
+
     public let cues: [LyricCue]
     public let sungCues: [LyricCue]
     public let plainText: String
@@ -37,10 +42,10 @@ public struct LyricsTimeline: Sendable, Equatable {
     public var isTimed: Bool { !cues.isEmpty }
 
     public init(lrc: String, translation: String? = nil, lines wordLines: [SourceLyricLine]? = nil) {
-        let timestamp = try! NSRegularExpression(pattern: #"^\[(\d{1,4}):([0-5]?\d)(?:[.:](\d{1,3}))?\]"#)
-        let offsetTag = try! NSRegularExpression(pattern: #"^\[offset:\s*([+-]?\d+)\s*\]$"#, options: .caseInsensitive)
-        let metadata = try! NSRegularExpression(pattern: #"^\[[A-Za-z][A-Za-z0-9_-]*:.*\]$"#)
-        let wordTag = try! NSRegularExpression(pattern: #"<\d{1,4}:[0-5]?\d(?:[.:]\d{1,3})?>"#)
+        let timestamp = Self.timestampRegex
+        let offsetTag = Self.offsetTagRegex
+        let metadata = Self.metadataRegex
+        let wordTag = Self.wordTagRegex
         var offset = 0.0
         var groups: [Int: [String]] = [:]
         var plain: [String] = []

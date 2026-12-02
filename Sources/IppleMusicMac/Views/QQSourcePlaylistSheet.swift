@@ -17,6 +17,7 @@ struct QQSourcePlaylistSheet: View {
             QQSourcePlaylistContent(source: source, playlistID: playlistID, client: store.api, info: info,
                 onManageSources: { dismiss(); store.selection = .sources })
         }
+        .environment(\.windowToolbarClearance, 0)
         .frame(width: 900, height: 660)
     }
 }

@@ -26,6 +26,12 @@ public struct MediaResource: @unchecked Sendable {
 
 }
 
+struct CollectionFavoriteUpdate: Encodable, Sendable {
+    let ownerID: String
+    let sessionVersion: Int64
+    let enabled: Bool
+}
+
 struct TrackReference: Encodable, Sendable {
     let trackID: String
     enum CodingKeys: String, CodingKey { case trackID = "trackId" }
@@ -80,6 +86,24 @@ extension MusicAPIClient {
     public func sourceAlbum(id: String, resourceID: String) async throws -> SourceAlbum {
         try await request("GET", ["api", "v1", "sources", id, "albums", resourceID])
     }
+    public func isQQAlbumFavorite(sourceID: String, albumID: String) async throws -> Bool {
+        try await request("GET", ["api", "v1", "sources", sourceID, "qq-album-favorites", albumID])
+    }
+
+    public func setQQAlbumFavorite(source: SourceConnection, albumID: String, enabled: Bool) async throws -> Bool {
+        try await request("PUT", ["api", "v1", "sources", source.id, "qq-album-favorites", albumID],
+                          body: CollectionFavoriteUpdate(ownerID: source.ownerID, sessionVersion: source.version, enabled: enabled))
+    }
+
+    public func isQQPlaylistFavorite(sourceID: String, playlistID: String) async throws -> Bool {
+        try await request("GET", ["api", "v1", "sources", sourceID, "qq-playlist-favorites", playlistID])
+    }
+
+    public func setQQPlaylistFavorite(source: SourceConnection, playlistID: String, enabled: Bool) async throws -> Bool {
+        try await request("PUT", ["api", "v1", "sources", source.id, "qq-playlist-favorites", playlistID],
+            body: CollectionFavoriteUpdate(ownerID: source.ownerID, sessionVersion: source.version, enabled: enabled))
+    }
+
     public func sourceArtist(id: String, resourceID: String) async throws -> SourceArtist {
         try await request("GET", ["api", "v1", "sources", id, "artists", resourceID])
     }

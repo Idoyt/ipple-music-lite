@@ -80,9 +80,11 @@ struct LocalMusicRepository {
         return result
     }
 
-    mutating func saveLibrary() throws {
+    mutating func saveLibrary(includeCatalog: Bool = true) throws {
         library.revision += 1
         try write(library, to: "library.json")
-        try write(metadata, to: "catalog.json")
+        if includeCatalog {
+            try write(metadata, to: "catalog.json")
+        }
     }
 }

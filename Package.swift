@@ -13,7 +13,10 @@ let package = Package(
         .executableTarget(
             name: "IppleMusicMac",
             dependencies: ["MusicCore"],
-            resources: [.copy("Resources/PlayingWaveform.gif"), .copy("Resources/LoginCovers")]
+            resources: [
+                .copy("Resources/PlayingWaveform.gif"), .copy("Resources/LoginCovers"),
+                .process("Resources/PlaylistBackgrounds.xcassets"),
+            ]
         ),
         .testTarget(name: "MusicCoreTests", dependencies: ["MusicCore"]),
     ]

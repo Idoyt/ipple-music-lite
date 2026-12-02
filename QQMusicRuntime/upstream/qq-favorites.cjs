@@ -13,7 +13,7 @@ async function rpc(axios, session, method, module, param, write = false) {
         headers: { Referer: 'https://y.qq.com/', 'Content-Type': 'application/json' }, timeout: 10000, maxContentLength: 2 << 20,
     })).data;
     const block = body?.favorite, data = block?.data;
-    const codes = [body?.code, block?.code, data?.code ?? 0, data?.subcode ?? 0, ...(write ? [data?.retCode] : [])];
+    const codes = [body?.code, block?.code, data?.code ?? 0, data?.subcode ?? 0, ...(write && module === 'music.musicasset.PlaylistDetailWrite' ? [data?.retCode] : [])];
     if (!data || codes.some(code => code === undefined || Number(code) !== 0)) {
         const code = codes.find(code => code === undefined || Number(code) !== 0);
         throw new LibraryFailure([301, 1000, 1001, 2000, 401, 403].includes(Number(code)) ? 'expired' : 'unavailable');
@@ -43,4 +43,47 @@ async function set(axios, session, input) {
     if (after.liked[id] !== enabled) throw new LibraryFailure('unavailable');
     return after;
 }
-module.exports = { check, set, validMid };
+async function albumFavorite(axios, session, input) {
+    if (!session.cookie || session.uin === '0') throw new LibraryFailure('expired');
+    const mid = input?.album_id;
+    const enabled = input?.enabled;
+    if (!validMid(mid) || (enabled !== undefined && typeof enabled !== 'boolean')) throw new LibraryFailure('invalid');
+    const owner = session.uin;
+    const statusOwner = Number.isSafeInteger(Number(owner)) ? Number(owner) : owner;
+    async function read() {
+        const data = await rpc(axios, session, 'IsAlbumFan', 'music.musicasset.AlbumFavRead',
+            { uin: statusOwner, v_albumMid: [mid] });
+        const liked = data.m_fan?.[mid];
+        if (typeof liked !== 'boolean') throw new LibraryFailure('unavailable');
+        return liked;
+    }
+    const liked = await read();
+    if (enabled === undefined || liked === enabled) return { liked };
+    const result = await rpc(axios, session, enabled ? 'FavAlbum' : 'CancelFavAlbum', 'music.musicasset.AlbumFavWrite',
+        { uin: owner, v_albumMid: [mid] }, true);
+    if (result.result !== 0 || !Array.isArray(result.v_failedAlbumMid) || !Array.isArray(result.v_failedAlbumId)
+        || result.v_failedAlbumMid.length || result.v_failedAlbumId.length || await read() !== enabled) {
+        throw new LibraryFailure('unavailable');
+    }
+    return { liked: enabled };
+}
+async function playlistFavorite(axios, session, input) {
+    if (!session.cookie || session.uin === '0') throw new LibraryFailure('expired');
+    const id = input?.playlist_id, enabled = input?.enabled;
+    if (typeof id !== 'string' || !/^[1-9]\d{0,15}$/.test(id) || !Number.isSafeInteger(Number(id))
+        || (enabled !== undefined && typeof enabled !== 'boolean')) throw new LibraryFailure('invalid');
+    async function read() {
+        const data = await rpc(axios, session, 'IsPlaylistFan', 'music.musicasset.PlaylistFavRead', { v_tid: [Number(id)] });
+        const liked = data.m_fan?.[id];
+        if (typeof liked !== 'boolean') throw new LibraryFailure('unavailable');
+        return liked;
+    }
+    const liked = await read();
+    if (enabled === undefined || liked === enabled) return { liked };
+    const data = await rpc(axios, session, enabled ? 'FavPlaylist' : 'CancelFavPlaylist', 'music.musicasset.PlaylistFavWrite',
+        { uin: session.uin, v_playlistId: [Number(id)] }, true);
+    if (data.result !== 0 || !Array.isArray(data.v_failedPlaylistId) || data.v_failedPlaylistId.length
+        || await read() !== enabled) throw new LibraryFailure('unavailable');
+    return { liked: enabled };
+}
+module.exports = { check, set, validMid, albumFavorite, playlistFavorite };

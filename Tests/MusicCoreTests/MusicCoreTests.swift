@@ -271,4 +271,55 @@ final class MusicCoreTests: XCTestCase {
         let malformed = Data(#"{"id":"remote-list","tracks":[],"name":123}"#.utf8)
         XCTAssertThrowsError(try MusicJSON.decoder().decode(SourcePlaylist.self, from: malformed))
     }
+
+    func testFastJSONValueDecodePreservesAllTypesAndInt64Precision() throws {
+        let raw = Data(
+            #"{"n":null,"t":true,"f":false,"z":0,"o":1,"neg":-42,"big":9007199254740993,"pi":3.14,"s":"hi","arr":[true,0,1,"a",null,{"k":2}]}"#
+                .utf8)
+        let fast = try JSONValue.decode(from: raw)
+        let standard = try JSONDecoder().decode(JSONValue.self, from: raw)
+        XCTAssertEqual(fast, standard)
+        XCTAssertEqual(fast, .object([
+            "n": .null,
+            "t": .bool(true),
+            "f": .bool(false),
+            "z": .integer(0),
+            "o": .integer(1),
+            "neg": .integer(-42),
+            "big": .integer(9_007_199_254_740_993),
+            "pi": .number(3.14),
+            "s": .string("hi"),
+            "arr": .array([.bool(true), .integer(0), .integer(1), .string("a"), .null, .object(["k": .integer(2)])]),
+        ]))
+        XCTAssertEqual(try JSONValue.decode(from: Data("9007199254740993".utf8)), .integer(9_007_199_254_740_993))
+        XCTAssertThrowsError(try JSONValue.decode(from: Data("{bad".utf8)))
+    }
+
+    func testFastRFC3339DateDecodingMatchesISO8601Formatter() throws {
+        struct Box: Decodable { let date: Date }
+        let samples = [
+            "1970-01-01T00:00:00Z",
+            "2000-02-29T23:59:59Z",
+            "2024-02-29T12:34:56.789Z",
+            "2026-12-01T08:00:00+08:00",
+            "2026-12-01T08:00:00.250000-05:30",
+            "2026-11-13t01:02:03z",
+        ]
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let standard = ISO8601DateFormatter()
+        standard.formatOptions = [.withInternetDateTime]
+
+        let decoder = MusicJSON.decoder()
+        for raw in samples {
+            let reference = raw.uppercased()
+            let expected = try XCTUnwrap(fractional.date(from: reference) ?? standard.date(from: reference))
+            let decoded = try decoder.decode(Box.self, from: Data(#"{"date":"\#(raw)"}"#.utf8)).date
+            XCTAssertEqual(decoded.timeIntervalSince1970, expected.timeIntervalSince1970, accuracy: 1e-6, raw)
+        }
+        for invalid in ["", "2026-02-29T00:00:00Z", "2026-13-01T00:00:00Z", "2026-01-01T00:00:00", "2026-01-01T00:00:00.Z"] {
+            XCTAssertThrowsError(
+                try decoder.decode(Box.self, from: Data(#"{"date":"\#(invalid)"}"#.utf8)), invalid)
+        }
+    }
 }

@@ -2,6 +2,7 @@ import MusicCore
 import SwiftUI
 
 struct QQCollectionPage: View {
+    @Environment(\.windowToolbarClearance) private var toolbarClearance
     @Environment(\.workspaceIsActive) private var workspaceIsActive
     @State private var pageAppeared = false
     @Environment(AppStore.self) private var store
@@ -16,6 +17,16 @@ struct QQCollectionPage: View {
     var onOpenPlaylist: ((QQPlaylistSummary) -> Void)? = nil
     @State private var gridRestoreTarget: CGFloat?
     @State private var similarTrack: SourceTrack?
+    @State private var query = ""
+    @State private var playableOnly = false
+    @State private var filteredScroll = QQCollectionScrollState()
+
+    private var isFiltering: Bool { !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || playableOnly }
+    private var filteredIndices: [Int] {
+        let indices = query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? Array(state.tracks.indices) : state.matchingTrackIndices(query)
+        return playableOnly ? indices.filter { state.tracks[$0].isPlayable } : indices
+    }
 
     private var currentRow: Int? {
         store.player.currentSourceRow(in: state.tracks, sourceID: source.id, kind: kind, playlistID: playlistID)
@@ -27,31 +38,30 @@ struct QQCollectionPage: View {
     var body: some View {
         Group {
             if kind == .playlists {
-                collectionContent
+                collectionContent.background {
+                    PlaylistBackdrop(sourceID: source.id, coverID: nil, fallback: .standard)
+                }
             } else {
                 PlaylistPage(sourceID: source.id, info: pageInfo) {
-                    Button {
-                        if let index = state.tracks.firstIndex(where: \.isPlayable) { play(at: index) }
-                    } label: {
-                        Label("播放全部", systemImage: "play.fill")
+                    PlaylistActionBar(query: $query, playableOnly: $playableOnly,
+                        canPlay: !state.loading && state.tracks.contains(where: \.isPlayable)
+                            && !store.player.isPreparingQQQueue,
+                        onPlay: { if let index = state.tracks.firstIndex(where: \.isPlayable) { play(at: index) } },
+                        onRefresh: { state.refresh() }) {
+                        if kind == .playlist, let playlistID {
+                            QQPlaylistFavoriteButton(source: source, playlistID: playlistID)
+                                .id("\(source.ownerID):\(source.version):\(playlistID)")
+                        } else {
+                            SystemCollectionFavorite(isFavorites: kind == .favorites)
+                        }
                     }
-                    .disabled(state.loading || !state.tracks.contains(where: \.isPlayable) || store.player.isPreparingQQQueue)
-                    .accessibilityIdentifier("favorites.qq-play-all")
-                    Menu {
-                        Button("刷新", systemImage: "arrow.clockwise") { state.refresh() }
-                            .disabled(state.loading)
-                    } label: {
-                        Image(systemName: "ellipsis")
-                    }
-                    .menuIndicator(.hidden).help("更多歌单操作")
-                    .accessibilityLabel("更多歌单操作")
                 } content: {
                     collectionContent
                 }
             }
         }
         .overlay(alignment: .bottom) {
-            if kind != .playlists, !state.followingPlayback, currentRow != nil, workspaceIsActive {
+            if kind != .playlists, !state.followingPlayback, currentRow != nil, workspaceIsActive, !isFiltering {
                 PlaybackFollowButton {
                     state.followingPlayback = true
                     state.followRequest = UUID()
@@ -63,25 +73,33 @@ struct QQCollectionPage: View {
 
     private var pageInfo: PlaylistPageInfo {
         let name = (playlist?.name ?? state.playlist?.name).flatMap { $0.isEmpty ? nil : $0 }
-        let coverID: String?
-        if kind == .favorites {
-            coverID = state.tracks.first?.coverID.flatMap { $0.isEmpty ? nil : $0 }
-        } else {
-            coverID = initialInfo?.coverID ?? playlist?.coverID ?? state.playlist?.coverID
-                ?? state.tracks.first(where: { $0.coverID?.isEmpty == false })?.coverID
-        }
+        let explicitCover = [initialInfo?.coverID, playlist?.coverID, state.playlist?.coverID]
+            .compactMap { $0 }.first { !$0.isEmpty }
+        let trackCover = kind == .favorites ? state.tracks.first?.coverID
+            : state.tracks.first(where: { $0.coverID?.isEmpty == false })?.coverID
         return PlaylistPageInfo(
             title: initialInfo?.title ?? name ?? (kind == .favorites ? "喜欢的歌曲" : "歌单"),
-            coverID: coverID,
+            coverID: kind == .favorites ? nil : explicitCover,
+            background: .standard,
+            trackCoverID: trackCover.flatMap { $0.isEmpty ? nil : $0 },
             owner: initialInfo?.owner ?? (kind == .favorites ? store.user?.displayName : nil),
-            tags: initialInfo?.tags ?? [], description: initialInfo?.description,
+            tags: initialInfo?.tags ?? [], description: pageDescription,
             trackCount: state.cursor.total,
             coverTrackID: kind == .favorites ? state.tracks.first?.id : initialInfo?.coverTrackID)
     }
 
+    private var pageDescription: String? {
+        let candidates = [state.playlist?.description, playlist?.description, initialInfo?.description]
+        if let description = candidates.compactMap({ $0 }).first(where: { !$0.isEmpty }) { return description }
+        if kind == .favorites { return "你在 QQ 音乐中标记为喜欢的歌曲。" }
+        return state.playlist?.description == "" ? "暂无歌单简介" : nil
+    }
+
     private var collectionContent: some View {
         VStack(spacing: 0) {
-            if state.loading {
+            if state.readingPreview {
+                Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if state.loading {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if state.tracks.isEmpty && state.playlists.isEmpty, let failure = state.failure {
                 ContentUnavailableView {
@@ -105,19 +123,34 @@ struct QQCollectionPage: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             } else {
-                QQVirtualTrackList(
-                    tracks: state.tracks, source: source, paginationOffset: state.cursor.nextOffset, store: store,
-                    currentRow: currentRow,
-                    isPlaying: store.player.isPlaying,
-                    loadingRow: store.player.loadingSourceRow(
-                        in: state.tracks, sourceID: source.id, kind: kind, playlistID: playlistID),
-                    followingPlayback: state.followingPlayback && !store.player.isPreparingQQQueue,
-                    followRequest: state.followRequest,
-                    scrollState: state.trackScroll, isActive: state.isVisible && workspaceIsActive,
-                    onManualScroll: { state.followingPlayback = false },
-                    onPlay: { play(at: $0) }, onNearEnd: state.requestMore,
-                    onFindSimilar: kind == .favorites ? { similarTrack = $0 } : nil
-                )
+                let indices = filteredIndices
+                let tracks = indices.map { state.tracks[$0] }
+                let loading = store.player.loadingSourceRow(
+                    in: state.tracks, sourceID: source.id, kind: kind, playlistID: playlistID)
+                if tracks.isEmpty {
+                    if state.cursor.hasMore, state.failure == nil {
+                        ProgressView("正在查找歌曲…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        ContentUnavailableView("没有匹配的歌曲", systemImage: "magnifyingglass")
+                    }
+                } else {
+                    QQVirtualTrackList(
+                        tracks: tracks, source: source, paginationOffset: state.cursor.nextOffset, store: store,
+                        currentRow: currentRow.flatMap { indices.firstIndex(of: $0) },
+                        isPlaying: store.player.isPlaying,
+                        loadingRow: loading.flatMap { indices.firstIndex(of: $0) },
+                        followingPlayback: !isFiltering && state.followingPlayback && !store.player.isPreparingQQQueue,
+                        followRequest: state.followRequest,
+                        scrollState: isFiltering ? filteredScroll : state.trackScroll,
+                        isActive: state.isVisible && workspaceIsActive,
+                        onManualScroll: { state.followingPlayback = false },
+                        onPlay: { index in if indices.indices.contains(index) { play(at: indices[index]) } },
+                        onNearEnd: state.requestMore,
+                        onFindSimilar: kind == .favorites ? { similarTrack = $0 } : nil
+                    )
+                    .withPlaylistHeader
+                    .id(isFiltering)
+                }
             }
             if state.loadingMore {
                 ProgressView().controlSize(.small).frame(height: 26).frame(maxWidth: .infinity)
@@ -139,15 +172,22 @@ struct QQCollectionPage: View {
         }
         .onAppear {
             pageAppeared = true
-            if workspaceIsActive { state.activate() }
+            filteredScroll.isActive = workspaceIsActive
+            if workspaceIsActive { state.activate(); state.setSearching(isFiltering) }
         }
         .onDisappear {
             pageAppeared = false
+            filteredScroll.isActive = false
+            state.setSearching(false)
             state.deactivate()
         }
         .onChange(of: workspaceIsActive) { _, active in
             guard pageAppeared else { return }
-            if active { state.activate() } else { state.deactivate(preservingLayout: true) }
+            filteredScroll.isActive = active
+            if active { state.activate(); state.setSearching(isFiltering) } else { state.deactivate(preservingLayout: true) }
+        }
+        .onChange(of: isFiltering) { _, filtering in
+            state.setSearching(filtering && workspaceIsActive)
         }
         .onChange(of: state.tracks.count) { _, _ in loadFollowingTarget() }
         .onChange(of: state.followRequest) { _, _ in loadFollowingTarget() }
@@ -180,8 +220,12 @@ struct QQCollectionPage: View {
                                 }.frame(width: 160, alignment: .leading)
                             }.buttonStyle(.plain).accessibilityIdentifier("favorites.qq-playlist.\(playlist.id)")
                         }
-                        Color.clear.frame(height: 1).onAppear { state.requestMore() }
-                    }.padding(28)
+                        Color.clear.frame(height: 1)
+                            .id(state.cursor.nextOffset)
+                            .onAppear { state.requestMore() }
+                    }
+                    .padding([.horizontal, .bottom], 28)
+                    .padding(.top, max(28, toolbarClearance))
                 }
                 .scrollPosition($state.gridPosition)
                 .onAppear {

@@ -9,7 +9,7 @@ struct PersonalRecommendationSection: View {
     let mode: DiscoveryMode
     var onOpenDaily: ([SourceTrack]) -> Void = { _ in }
     var onDailyInvalidated: () -> Void = {}
-    @State private var page: SourceDiscovery?
+    private var page: SourceDiscovery? { store.discoveryPage(from: source, mode: mode) }
     @State private var failure: String?
     @State private var revision = 0
     @State private var dateKey = QQRecommendationDay.key()
@@ -17,8 +17,9 @@ struct PersonalRecommendationSection: View {
     @State private var playingArtwork: RecommendationArtworkSnapshot?
     @State private var previewArtwork: RecommendationArtworkSnapshot?
     private var title: String { mode == .daily ? "每日推荐" : "猜你喜欢" }
-    private var identity: String {
-        "\(store.user?.id ?? ""):\(source.id):\(source.version):\(revision):\(mode == .daily ? dateKey : "batch"):\(store.mediaCache.token())"
+    private var previewArtworkIdentity: [String] {
+        [source.ownerID, source.id, String(source.version), String(store.mediaCache.token()), mode == .daily ? dateKey : ""]
+            + (page?.tracks.prefix(2).flatMap { [$0.id, $0.coverID ?? ""] } ?? [])
     }
 
     var body: some View {
@@ -38,7 +39,9 @@ struct PersonalRecommendationSection: View {
                 .accessibilityIdentifier("discovery.\(mode.rawValue).title")
         }
         .frame(width: DiscoveryCardMetrics.recommendationWidth, alignment: .topLeading)
-        .task(id: identity) { await load() }
+        .modifier(DiscoveryRefresh(source: source, mode: mode, revision: revision,
+                                   day: mode == .daily ? dateKey : "", failure: $failure))
+        .task(id: previewArtworkIdentity) { await updatePreviewArtwork() }
         .task(id: playingArtworkIdentity) { await updatePlayingArtwork() }
         .task {
             guard mode == .daily else { return }
@@ -174,8 +177,10 @@ struct PersonalRecommendationSection: View {
             }
         } label: {
             Group {
-                if preparing || page == nil && failure == nil {
+                if preparing {
                     ProgressView().controlSize(.small).tint(.white)
+                } else if page == nil && failure == nil {
+                    DiscoveryLoadingIndicator().controlSize(.small).tint(.white)
                 } else {
                     Image(
                         systemName: failure != nil
@@ -186,10 +191,10 @@ struct PersonalRecommendationSection: View {
             }
             .foregroundStyle(.white).frame(width: 42, height: 42)
             .background {
-                Circle().fill(.ultraThinMaterial)
-                    .opacity(0.82)
-                    .overlay { Circle().fill(.black.opacity(0.22)) }
-                    .environment(\.colorScheme, .dark)
+                // Lightweight translucent circle instead of live scrolling .ultraThinMaterial
+                // (CABackdropLayer) inside Discovery's ScrollView.
+                Circle().fill(.black.opacity(0.46))
+                    .overlay { Circle().strokeBorder(.white.opacity(0.24), lineWidth: 0.75) }
             }
             .contentShape(Circle())
         }
@@ -230,11 +235,10 @@ struct PersonalRecommendationSection: View {
             do {
                 let result = try await store.dailyRecommendations(from: source)
                 guard account == store.user?.id, !Task.isCancelled else { return }
-                page = result
                 if openPage {
                     onOpenDaily(result.tracks)
                 } else if store.player.playbackRevision == playbackRevision, store.player.isPlaying == wasPlaying {
-                    await store.playRecommendations(result.tracks, from: source)
+                    await store.playSourceTracks(result.tracks, from: source)
                 }
             } catch {
                 guard account == store.user?.id, !Task.isCancelled else { return }
@@ -243,31 +247,18 @@ struct PersonalRecommendationSection: View {
         }
     }
 
-    private func load() async {
-        page = nil
-        failure = nil
-        let account = store.user?.id
-        do {
-            let result = try await store.recommendationPreview(from: source, mode: mode)
-            try Task.checkCancellation()
-            guard account == store.user?.id, source.ownerID == account else { return }
-            guard let version = result.sessionVersion, version > 0, !result.tracks.isEmpty else {
-                throw MusicAPIError(status: 502, code: "SOURCE_UNAVAILABLE")
-            }
-            page = result
-            if let first = result.tracks.first {
-                let prepared = await preparedArtwork(current: first, next: result.tracks.dropFirst().first)
-                guard !Task.isCancelled, account == store.user?.id else { return }
-                previewArtwork = prepared
-            }
-            if mode == .guessLike, playingArtwork == nil, let cached = store.cachedRadioArtwork(from: source) {
-                let prepared = await preparedArtwork(current: cached.current, next: cached.next)
-                guard !Task.isCancelled, account == store.user?.id, playingArtwork == nil else { return }
-                playingArtwork = prepared
-            }
-        } catch {
-            guard !Task.isCancelled, account == store.user?.id else { return }
-            failure = error.localizedDescription
+    private func updatePreviewArtwork() async {
+        guard let first = page?.tracks.first else {
+            if mode == .daily { previewArtwork = nil }
+            return
+        }
+        let prepared = await preparedArtwork(current: first, next: page?.tracks.dropFirst().first)
+        guard !Task.isCancelled else { return }
+        previewArtwork = prepared
+        if mode == .guessLike, playingArtwork == nil, let cached = store.cachedRadioArtwork(from: source) {
+            let lastPlayed = await preparedArtwork(current: cached.current, next: cached.next)
+            guard !Task.isCancelled, playingArtwork == nil else { return }
+            playingArtwork = lastPlayed
         }
     }
 }
@@ -281,6 +272,8 @@ struct DailyRecommendationContent: View {
     @State private var following = true
     @State private var followRequest = UUID()
     @State private var scrollState = QQCollectionScrollState()
+    @State private var query = ""
+    @State private var playableOnly = false
 
     private var currentRow: Int? {
         store.player.currentSourceRow(in: tracks, sourceID: source.id, kind: .playlist, playlistID: nil)
@@ -289,35 +282,54 @@ struct DailyRecommendationContent: View {
     var body: some View {
         VStack(spacing: 0) {
             PlaylistPage(sourceID: source.id,
-                info: PlaylistPageInfo(title: "每日推荐", coverID: tracks.first?.coverID,
-                    owner: store.user?.displayName, trackCount: Int64(tracks.count))) {
-                Button("播放全部", systemImage: "play.fill") {
-                    Task {
-                        preparing = true
-                        defer { preparing = false }
-                        following = true
-                        followRequest = UUID()
-                        await store.playRecommendations(tracks, from: source)
-                    }
-                }.disabled(preparing || tracks.isEmpty)
-                if preparing { ProgressView().controlSize(.small) }
+                info: PlaylistPageInfo(title: "每日推荐", trackCoverID: tracks.first?.coverID,
+                    owner: store.user?.displayName, description: "QQ 音乐根据你的收听偏好每日推荐的歌曲。",
+                    trackCount: Int64(tracks.count))) {
+                PlaylistActionBar(query: $query, playableOnly: $playableOnly,
+                    canPlay: !preparing && tracks.contains(where: \.isPlayable),
+                    onPlay: {
+                        Task {
+                            preparing = true
+                            defer { preparing = false }
+                            following = true
+                            followRequest = UUID()
+                            await store.playSourceTracks(tracks.filter(\.isPlayable), from: source)
+                        }
+                    }) {
+                    SystemCollectionFavorite()
+                }
             } content: {
-                QQVirtualTrackList(
-                    tracks: tracks, source: source, paginationOffset: tracks.count, store: store,
-                    currentRow: currentRow, isPlaying: store.player.isPlaying,
-                    loadingRow: store.player.loadingSourceRow(in: tracks, sourceID: source.id, kind: .playlist, playlistID: nil),
-                    followingPlayback: following, followRequest: followRequest,
-                    scrollState: scrollState, isActive: workspaceIsActive,
-                    onManualScroll: { following = false },
-                    onPlay: { index in
-                        guard tracks.indices.contains(index), tracks[index].isPlayable else { return }
-                        following = true
-                        followRequest = UUID()
-                        Task { await store.importTrack(tracks[index], from: source, play: true) }
-                    }, onNearEnd: {}, onFindSimilar: nil)
-                .overlay(alignment: .bottom) {
-                    if !following, currentRow != nil {
-                        PlaybackFollowButton { following = true; followRequest = UUID() }.padding(10)
+                let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                let indices = tracks.indices.filter { index in
+                    let track = tracks[index]
+                    return (!playableOnly || track.isPlayable) && (term.isEmpty ||
+                        ([track.title, track.album] + track.artists).contains { $0.localizedStandardContains(term) })
+                }
+                let visible = indices.map { tracks[$0] }
+                let filtering = !term.isEmpty || playableOnly
+                if visible.isEmpty {
+                    ContentUnavailableView("没有匹配的歌曲", systemImage: "magnifyingglass")
+                } else {
+                    QQVirtualTrackList(
+                        tracks: visible, source: source, paginationOffset: tracks.count, store: store,
+                        currentRow: currentRow.flatMap { indices.firstIndex(of: $0) }, isPlaying: store.player.isPlaying,
+                        loadingRow: store.player.loadingSourceRow(in: tracks, sourceID: source.id, kind: .playlist, playlistID: nil).flatMap { indices.firstIndex(of: $0) },
+                        followingPlayback: following && !filtering, followRequest: followRequest,
+                        scrollState: scrollState, isActive: workspaceIsActive,
+                        onManualScroll: { following = false },
+                        onPlay: { index in
+                            guard indices.indices.contains(index) else { return }
+                            let index = indices[index]
+                            guard tracks[index].isPlayable else { return }
+                            following = true
+                            followRequest = UUID()
+                            Task { await store.importTrack(tracks[index], from: source, play: true) }
+                        }, onNearEnd: {}, onFindSimilar: nil)
+                    .withPlaylistHeader
+                    .overlay(alignment: .bottom) {
+                        if !following, currentRow != nil, !filtering {
+                            PlaybackFollowButton { following = true; followRequest = UUID() }.padding(10)
+                        }
                     }
                 }
             }

@@ -27,6 +27,12 @@ struct QQVirtualTrackList: NSViewRepresentable {
     private var highlightsHover: Bool { onFindSimilar != nil || history != nil }
     private var identifier: String { history == nil ? "favorites.qq" : "favorites.history" }
 
+    static let headerHeight: CGFloat = 46
+
+    var withPlaylistHeader: some View {
+        anchorPreference(key: PlaylistBackdropBounds.self, value: .bounds) { .init(table: $0) }
+    }
+
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeNSView(context: Context) -> NSScrollView {
@@ -38,7 +44,10 @@ struct QQVirtualTrackList: NSViewRepresentable {
         table.setAccessibilityIdentifier(identifier + "-tracks")
         table.rowHeight = 52
         table.usesAutomaticRowHeights = false
-        table.usesAlternatingRowBackgroundColors = true
+        scroll.drawsBackground = false
+        scroll.contentView.drawsBackground = false
+        table.backgroundColor = .clear
+        table.usesAlternatingRowBackgroundColors = false
         if highlightsHover { table.selectionHighlightStyle = .none }
         table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
         table.headerView = QQBorderlessHeaderView(
@@ -65,6 +74,7 @@ struct QQVirtualTrackList: NSViewRepresentable {
         scroll.borderType = .noBorder
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
+        scroll.scrollerStyle = .overlay
         context.coordinator.table = table
         let manualScroll: () -> Void = { [weak coordinator = context.coordinator] in coordinator?.manualScroll() }
         scroll.onManualScroll = manualScroll
@@ -101,7 +111,7 @@ struct QQVirtualTrackList: NSViewRepresentable {
         if history == nil, old.sourceID == sourceID, tracks.count > old.tracks.count, tracks.starts(with: old.tracks) {
             table.insertRows(at: IndexSet(integersIn: old.tracks.count..<tracks.count), withAnimation: [])
         } else if old.tracks != tracks || old.sourceID != sourceID || old.history != history {
-            table.reloadData()
+            context.coordinator.updateRows(table, previous: old)
         }
         if old.currentRow != currentRow || old.isPlaying != isPlaying || old.loadingRow != loadingRow || !old.isActive {
             context.coordinator.updatePlaybackRows(
@@ -111,6 +121,10 @@ struct QQVirtualTrackList: NSViewRepresentable {
         context.coordinator.updateFollowing(previous: old)
         context.coordinator.prefetchIfNeeded()
         if !old.isActive { table.refreshHoveredRow() }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSScrollView, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions(by: CGSize(width: 600, height: 400))
     }
 
     static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
@@ -129,6 +143,7 @@ struct QQVirtualTrackList: NSViewRepresentable {
         private var lastFollowedRow: Int?
         private var lastViewportHeight: CGFloat = 0
         private var manuallySuspended = false
+        private var updatingRows = false
         private var restoringPosition: Bool
         private var lastViewportBounds: NSRect?
         private var lastVisibleRowCount = -1
@@ -151,7 +166,7 @@ struct QQVirtualTrackList: NSViewRepresentable {
         }
 
         func scrollChanged() {
-            guard parent.isActive, parent.scrollState.isActive, let scroll = table?.enclosingScrollView,
+            guard !updatingRows, parent.isActive, parent.scrollState.isActive, let scroll = table?.enclosingScrollView,
                 scroll.window != nil, scroll.contentView.bounds.height > 0
             else { return }
             restorePositionIfNeeded()
@@ -163,8 +178,55 @@ struct QQVirtualTrackList: NSViewRepresentable {
             lastVisibleRowCount = count
             table?.refreshHoveredRow()
             if parent.scrollState.origin != bounds.origin { parent.scrollState.origin = bounds.origin }
+            if let table {
+                let row = table.rows(in: table.visibleRect).location
+                if parent.tracks.indices.contains(row), row > 0 || bounds.minY > table.rect(ofRow: 0).minY + 1 {
+                    parent.scrollState.anchorID = parent.history?[row].record.id ?? parent.tracks[row].id
+                    parent.scrollState.anchorOffset = bounds.minY - table.rect(ofRow: row).minY
+                } else {
+                    parent.scrollState.anchorID = nil
+                }
+            }
             prefetchIfNeeded()
             followIfNeeded()
+        }
+
+        // Common membership edits shift one row. Keep mounted cells and their decoded covers.
+        private func insertion<Row: Equatable>(from shorter: [Row], to longer: [Row]) -> Int? {
+            guard longer.count == shorter.count + 1 else { return nil }
+            let index = shorter.indices.first { shorter[$0] != longer[$0] } ?? shorter.count
+            return shorter[index...].elementsEqual(longer[(index + 1)...]) ? index : nil
+        }
+
+        func updateRows(_ table: NSTableView, previous: QQVirtualTrackList) {
+            updatingRows = true
+            let added: Int?
+            let removed: Int?
+            if let old = previous.history, let new = parent.history {
+                added = insertion(from: old, to: new)
+                removed = insertion(from: new, to: old)
+            } else if previous.sourceID == parent.sourceID, previous.history == nil, parent.history == nil {
+                added = insertion(from: previous.tracks, to: parent.tracks)
+                removed = insertion(from: parent.tracks, to: previous.tracks)
+            } else {
+                added = nil
+                removed = nil
+            }
+            if let added { table.insertRows(at: IndexSet(integer: added), withAnimation: []) }
+            else if let removed { table.removeRows(at: IndexSet(integer: removed), withAnimation: []) }
+            else {
+                lastPrefetchedOffset = nil
+                table.reloadData()
+            }
+            updatingRows = false
+            if parent.scrollState.anchorID != nil { restoringPosition = true }
+            restorePositionIfNeeded()
+            if let changed = added ?? removed {
+                let visible = table.rows(in: table.visibleRect)
+                let first = max(changed, visible.location)
+                let end = min(NSMaxRange(visible), parent.tracks.count)
+                if first < end { updatePlaybackRows(Set(first..<end)) }
+            }
         }
 
         func restorePositionIfNeeded() {
@@ -185,6 +247,11 @@ struct QQVirtualTrackList: NSViewRepresentable {
             lastViewportHeight = scroll.contentView.bounds.height
             var bounds = scroll.contentView.bounds
             bounds.origin = origin
+            if let id = parent.scrollState.anchorID {
+                let index = parent.history?.firstIndex { $0.record.id == id } ?? (parent.history == nil
+                    ? parent.tracks.firstIndex { $0.id == id } : nil)
+                if let index { bounds.origin.y = table.rect(ofRow: index).minY + parent.scrollState.anchorOffset }
+            }
             let constrained = scroll.contentView.constrainBoundsRect(bounds)
             scroll.contentView.scroll(to: constrained.origin)
             scroll.reflectScrolledClipView(scroll.contentView)
@@ -288,7 +355,7 @@ struct QQVirtualTrackList: NSViewRepresentable {
             let track = parent.tracks[row]
             let current = parent.currentRow == row
             let history = parent.history?[row]
-            let identity = history?.record.id ?? "\(row):" + track.id
+            let identity = history?.record.id ?? track.id
             let play = { [parent] in
                 guard track.isPlayable else { return }
                 if current {
@@ -370,6 +437,7 @@ struct QQVirtualTrackList: NSViewRepresentable {
         }
 
         private func updateRow(_ view: QQPlaybackRowView, at row: Int) {
+            view.isAlternate = !row.isMultiple(of: 2)
             view.isCurrent = parent.currentRow == row
             view.isHovered = hoveredRow == row
             view.setAccessibilityIdentifier(parent.identifier + (view.isCurrent ? "-current.\(row)" : "-row.\(row)"))
@@ -399,7 +467,11 @@ struct QQVirtualTrackList: NSViewRepresentable {
             guard parent.isActive, parent.scrollState.isActive, !restoringPosition, let table, !parent.tracks.isEmpty
             else { return }
             let visible = table.rows(in: table.visibleRect)
-            guard visible.location != NSNotFound, NSMaxRange(visible) >= parent.tracks.count - 12 else { return }
+            guard visible.location != NSNotFound else { return }
+            guard NSMaxRange(visible) >= parent.tracks.count - 12 else {
+                lastPrefetchedOffset = nil
+                return
+            }
             // Layout and playback invalidations may report the same viewport repeatedly.
             // The raw offset also advances for empty/filtered pages, so pagination never stalls there.
             guard lastPrefetchedOffset != parent.paginationOffset else { return }
@@ -492,7 +564,8 @@ private struct QQFavoriteRowActions: View {
                     await store.setQQTrackAsNext(track, from: source)
                 }
             }.disabled(settingNextTrack)
-            action("搜索相似歌曲", symbol: "magnifyingglass", id: "similar", onFindSimilar)
+            action("搜索相似歌曲", symbol: historyTrack == nil ? "music.quarternote.3" : "magnifyingglass",
+                   id: "similar", onFindSimilar)
         }
         .buttonStyle(.borderless)
         .fixedSize()
@@ -518,25 +591,30 @@ private struct QQFavoriteRowActions: View {
 }
 
 private final class QQBorderlessHeaderView: NSTableHeaderView {
-    static let topPadding: CGFloat = 8
-    static let height: CGFloat = 28 + topPadding
+    override var isOpaque: Bool { false }
+    static let height = QQVirtualTrackList.headerHeight
+
+    override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        guard let clip = superview as? NSClipView else { return }
+        clip.drawsBackground = false
+    }
 
     override func draw(_ dirtyRect: NSRect) {
-        NSColor.textBackgroundColor.setFill()
-        dirtyRect.fill()
         guard let tableView else { return }
         for (index, column) in tableView.tableColumns.enumerated() {
             let rect = headerRect(ofColumn: index)
             guard rect.intersects(dirtyRect) else { continue }
-            var titleRect = rect.insetBy(dx: 10, dy: 0)
-            titleRect.size.height = max(0, titleRect.height - Self.topPadding)
-            if isFlipped { titleRect.origin.y += Self.topPadding }
-            column.headerCell.drawInterior(withFrame: titleRect, in: self)
+            let height = column.headerCell.cellSize.height
+            let title = NSRect(x: rect.minX + 10, y: rect.midY - height / 2,
+                               width: max(0, rect.width - 20), height: height)
+            column.headerCell.drawInterior(withFrame: title, in: self)
         }
     }
 }
 
 private final class QQPlaybackRowView: NSTableRowView {
+    var isAlternate = false { didSet { if oldValue != isAlternate { needsDisplay = true } } }
     var isCurrent = false { didSet { if oldValue != isCurrent { needsDisplay = true } } }
     var isHovered = false { didSet { if oldValue != isHovered { needsDisplay = true } } }
 
@@ -561,8 +639,9 @@ private final class QQPlaybackRowView: NSTableRowView {
             drawHighlight(NSColor.labelColor.withAlphaComponent(0.10))
         } else if isCurrent {
             drawCurrentBackground()
-        } else {
-            super.drawBackground(in: dirtyRect)
+        } else if isAlternate {
+            NSColor.labelColor.withAlphaComponent(0.035).setFill()
+            dirtyRect.fill(using: .sourceOver)
         }
     }
 
@@ -582,15 +661,115 @@ private final class QQPlaybackRowView: NSTableRowView {
     }
 }
 
+private final class QQTrackClipView: NSClipView {
+    private let topFadeMask = CAGradientLayer()
+    private var topFadeHeight: CGFloat = 0
+    private var lastMaskKey: (height: Int, fade: Int)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        drawsBackground = false
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func setTopFadeHeight(_ height: CGFloat) {
+        let clamped = max(0, height)
+        guard abs(clamped - topFadeHeight) > 0.1 || (clamped > 0 && layer?.mask !== topFadeMask) else { return }
+        topFadeHeight = clamped
+        syncTopFadeMask()
+    }
+
+    override func setBoundsOrigin(_ newOrigin: NSPoint) {
+        super.setBoundsOrigin(newOrigin)
+        syncTopFadeMask()
+    }
+
+    override func setBoundsSize(_ newSize: NSSize) {
+        super.setBoundsSize(newSize)
+        syncTopFadeMask()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        syncTopFadeMask()
+    }
+
+    override func layout() {
+        super.layout()
+        syncTopFadeMask()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        syncTopFadeMask()
+    }
+
+    func syncTopFadeMask() {
+        guard let layer else { return }
+        let visibleBounds = bounds
+        let viewportHeight = visibleBounds.height
+        guard topFadeHeight > 0.5, viewportHeight > 0.5 else {
+            if layer.mask === topFadeMask {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                layer.mask = nil
+                CATransaction.commit()
+            }
+            return
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if topFadeMask.frame != visibleBounds { topFadeMask.frame = visibleBounds }
+        if layer.mask !== topFadeMask { layer.mask = topFadeMask }
+        let key = (height: Int((viewportHeight * 10).rounded()), fade: Int((topFadeHeight * 10).rounded()))
+        if lastMaskKey?.height != key.height || lastMaskKey?.fade != key.fade {
+            lastMaskKey = key
+            // Parent NSScrollView's backing layer is geometry-flipped and this clip layer inherits top-down Y:
+            // startPoint (0.5, 0) is visual top (alpha 0 = fully transparent), fading to opaque by topFadeHeight.
+            let endFraction = min(1, topFadeHeight / viewportHeight)
+            let steps = 12
+            var colors: [CGColor] = []
+            var locations: [NSNumber] = []
+            colors.reserveCapacity(steps + 2)
+            locations.reserveCapacity(steps + 2)
+            for step in 0...steps {
+                let s = CGFloat(step) / CGFloat(steps)
+                let opacity = PlaylistHeaderBlurMetrics.cosineAlpha(progress: 1 - s)
+                colors.append(NSColor.white.withAlphaComponent(opacity).cgColor)
+                locations.append(NSNumber(value: Double(endFraction * s)))
+            }
+            if endFraction < 1 {
+                colors.append(NSColor.white.cgColor)
+                locations.append(1)
+            }
+            topFadeMask.startPoint = CGPoint(x: 0.5, y: 0)
+            topFadeMask.endPoint = CGPoint(x: 0.5, y: 1)
+            topFadeMask.colors = colors
+            topFadeMask.locations = locations
+        }
+        CATransaction.commit()
+    }
+}
+
 private final class QQTrackScrollView: NSScrollView {
     // The overrides only report scrolling; AppKit still owns wheel deltas and momentum.
     override class var isCompatibleWithResponsiveScrolling: Bool { true }
+    override var scrollerStyle: NSScroller.Style {
+        get { .overlay }
+        set { super.scrollerStyle = .overlay }
+    }
     var onScroll: (() -> Void)?
     var onManualScroll: (() -> Void)?
     var onScrollActivityChange: ((Bool) -> Void)?
+    private let headerBlurView = PlaylistHeaderBlurEffectView()
+    private let trackClipView = QQTrackClipView()
 
     override init(frame: NSRect) {
         super.init(frame: frame)
+        contentView = trackClipView
+        super.scrollerStyle = .overlay
         NotificationCenter.default.addObserver(self, selector: #selector(scrollStarted),
             name: NSScrollView.willStartLiveScrollNotification, object: self)
         NotificationCenter.default.addObserver(self, selector: #selector(scrollEnded),
@@ -605,6 +784,8 @@ private final class QQTrackScrollView: NSScrollView {
     }
     override func layout() {
         super.layout()
+        updateHeaderBlurLayout()
+        trackClipView.syncTopFadeMask()
         onScroll?()
     }
     override func scrollWheel(with event: NSEvent) {
@@ -613,15 +794,101 @@ private final class QQTrackScrollView: NSScrollView {
     }
     override func reflectScrolledClipView(_ cView: NSClipView) {
         super.reflectScrolledClipView(cView)
+        trackClipView.syncTopFadeMask()
         onScroll?()
+    }
+
+    private func updateHeaderBlurLayout() {
+        guard let headerClipView = (documentView as? NSTableView)?.headerView?.superview,
+              headerClipView.superview === self,
+              !headerClipView.isHidden,
+              headerClipView.frame.height > 0
+        else {
+            headerBlurView.isHidden = true
+            trackClipView.setTopFadeHeight(0)
+            return
+        }
+        if headerBlurView.superview !== self {
+            addSubview(headerBlurView, positioned: .below, relativeTo: headerClipView)
+        } else if let blurIndex = subviews.firstIndex(of: headerBlurView),
+                  let headerIndex = subviews.firstIndex(of: headerClipView),
+                  let contentIndex = subviews.firstIndex(of: contentView),
+                  !(blurIndex > contentIndex && blurIndex < headerIndex)
+        {
+            addSubview(headerBlurView, positioned: .below, relativeTo: headerClipView)
+        }
+        let headerHeight = headerClipView.frame.height
+        let blurHeight = min(bounds.height, headerHeight + PlaylistHeaderBlurMetrics.liveBlurExtension)
+        let targetFrame = NSRect(x: 0, y: 0, width: bounds.width, height: max(0, blurHeight))
+        headerBlurView.isHidden = targetFrame.isEmpty
+        if headerBlurView.frame != targetFrame { headerBlurView.frame = targetFrame }
+        let fadeStart = max(0, headerHeight - PlaylistHeaderBlurMetrics.liveBlurFadeStartInset)
+        headerBlurView.configure(fadeStart: fadeStart, topOverscan: PlaylistHeaderBlurMetrics.seamOverscan)
+        let topFadeHeight = max(0, blurHeight - PlaylistHeaderBlurMetrics.liveBlurBottomZeroBuffer)
+        trackClipView.setTopFadeHeight(topFadeHeight)
     }
 }
 
 private final class QQTrackScroller: NSScroller {
+    override class var isCompatibleWithOverlayScrollers: Bool { true }
+    override var isOpaque: Bool { false }
     var onManualScroll: (() -> Void)?
+
+    override func drawKnobSlot(in slotRect: NSRect, highlight flag: Bool) {
+        // Trackless floating thumb: never draw a slot background or hover track.
+    }
+
+    override func updateLayer() {
+        super.updateLayer()
+        hideTrackLayer()
+    }
+
+    override func layout() {
+        super.layout()
+        hideTrackLayer()
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        hideTrackLayer()
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: event)
+        hideTrackLayer()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        hideTrackLayer()
+    }
+
     override func mouseDown(with event: NSEvent) {
         onManualScroll?()
         super.mouseDown(with: event)
+        hideTrackLayer()
+    }
+
+    /// Keep AppKit's single native overlay capsule knob while hiding the internal hover track sublayer.
+    private func hideTrackLayer() {
+        guard let sublayers = layer?.sublayers, sublayers.count >= 2 else { return }
+        let slotRect = rect(for: .knobSlot)
+        let knobRect = rect(for: .knob)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (index, sublayer) in sublayers.enumerated() {
+            let matchesSlot = !slotRect.isEmpty && abs(sublayer.frame.height - slotRect.height) < 2
+                && abs(sublayer.frame.height - knobRect.height) > 2
+            let isTrackLayer = matchesSlot
+                || (index == 0 && sublayers.count == 2 && sublayer.frame.height >= sublayers[1].frame.height)
+            if isTrackLayer {
+                sublayer.isHidden = true
+                sublayer.opacity = 0
+            } else {
+                sublayer.isHidden = false
+            }
+        }
+        CATransaction.commit()
     }
 }
 

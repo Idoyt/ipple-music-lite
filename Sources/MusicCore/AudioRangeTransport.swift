@@ -172,7 +172,7 @@ extension MusicAPIClient {
                 guard segment.isValid, segment.matches(head) else {
                     throw MusicAPIError(status: 0, code: "AUDIO_CHANGED")
                 }
-                return try JSONEncoder().encode(segment)
+                return try segment.encodeBinary()
             }
         } catch {
             // Speculative cache failures never interrupt playback.

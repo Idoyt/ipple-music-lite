@@ -10,6 +10,7 @@ struct PlaybackLyricsSlideHost<Content: View>: NSViewRepresentable {
     var reservedWidth: CGFloat
     var isPresented: Bool
     var animate: Bool
+    var onBackgroundClick: (() -> Void)? = nil
     @ViewBuilder var content: () -> Content
 
     final class Coordinator {
@@ -30,7 +31,13 @@ struct PlaybackLyricsSlideHost<Content: View>: NSViewRepresentable {
             context.coordinator.snapshot = snapshot
             view.host.rootView = content()
         }
+        view.onBackgroundClick = onBackgroundClick
         view.configure(reservedWidth: reservedWidth, isPresented: isPresented, animate: animate)
+    }
+    func sizeThatFits(
+        _ proposal: ProposedViewSize, nsView: PlaybackLyricsSlideSurface<Content>, context: Context
+    ) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
     }
     static func dismantleNSView(_ view: PlaybackLyricsSlideSurface<Content>, coordinator: Coordinator) {
         view.stop()
@@ -39,10 +46,12 @@ struct PlaybackLyricsSlideHost<Content: View>: NSViewRepresentable {
 
 final class PlaybackLyricsSlideSurface<Content: View>: NSView {
     let host: NSHostingView<Content>
+    var onBackgroundClick: (() -> Void)?
     private var reservedWidth: CGFloat = 0
     private var presented = false
     private var laidOutSize = CGSize.zero
     private var animationFrom: CGFloat = 0
+    private var backgroundClickOrigin: NSPoint?
     private(set) var layoutCount = 0
 
     init(content: Content) {
@@ -55,6 +64,19 @@ final class PlaybackLyricsSlideSurface<Content: View>: NSView {
     }
     required init?(coder: NSCoder) { nil }
     override var isFlipped: Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        backgroundClickOrigin = convert(event.locationInWindow, from: nil)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard let origin = backgroundClickOrigin else { return }
+        backgroundClickOrigin = nil
+        let point = convert(event.locationInWindow, from: nil)
+        if hypot(point.x - origin.x, point.y - origin.y) <= 6 {
+            onBackgroundClick?()
+        }
+    }
 
     var displayedCenterX: CGFloat {
         guard let layer = host.layer, layer.animation(forKey: "lyrics-comment-slide") != nil else {

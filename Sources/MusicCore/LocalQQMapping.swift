@@ -35,12 +35,29 @@ enum LocalQQMapping {
         return flags & 0xE != 0
     }
 
+    static func collectionDescription(_ value: JSONValue) -> String? {
+        let raw = value.first("desc", "dirDesc", "description", "diss_desc", "dissdesc", "dir_desc").text
+        guard !raw.isEmpty else { return nil }
+        let description = raw
+            .replacingOccurrences(of: #"<br\s*/?>"#, with: "\n", options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(of: "&nbsp;", with: " ")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&#10;", with: "\n")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return description.isEmpty ? nil : description
+    }
+
     static func album(_ value: JSONValue) -> SourceAlbum {
         let id = value.first("mid", "album_mid", "albummid", "albumMid").text
         let artist = value.first("singername", "singer_name", "singerName").text
         return SourceAlbum(id: id, name: value.first("name", "title", "album_name", "albumname", "albumName").text,
                            artist: artist.isEmpty ? value["singers"].list.map { $0["name"].text }.joined(separator: ", ") : artist,
                            coverID: value["pmid"].text.isEmpty ? id : value["pmid"].text,
+                           description: collectionDescription(value),
                            tracks: value.first("list", "songlist").list.map(track))
     }
 

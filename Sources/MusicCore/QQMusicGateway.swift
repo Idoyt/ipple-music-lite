@@ -114,7 +114,7 @@ actor QQMusicGateway {
             let responseURL = response.url, MusicAPIClient.sameOrigin(endpoint.url, responseURL),
             (200...299).contains(response.statusCode), data.count <= 16 * 1024 * 1024
         else { throw MusicAPIError(status: 502, code: "SOURCE_UNAVAILABLE") }
-        let result = try JSONDecoder().decode(JSONValue.self, from: data)
+        let result = try JSONValue.decode(from: data)
         return try normalized(result)
     }
 

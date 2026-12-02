@@ -24,6 +24,7 @@ fs.copyFileSync(path.join(__dirname, 'qq-recommendations.cjs'), path.join(root, 
 fs.copyFileSync(path.join(__dirname, 'qq-favorites.cjs'), path.join(root, 'util/ipple-favorites.js'));
 fs.copyFileSync(path.join(__dirname, 'qq-web.cjs'), path.join(root, 'util/ipple-web.js'));
 fs.copyFileSync(path.join(__dirname, 'qmweb-sign.LICENSE'), path.join(root, 'util/qmweb-sign.LICENSE'));
+patch('routers/context/getAlbumInfo.js', '\t\t\talbummid,', '\t\t\talbummid,\n\t\t\tsong_begin: ctx.query.song_begin,\n\t\t\tsong_num: ctx.query.song_num,');
 patch('app.js', 'app.use(cookie());', "app.use(require('./util/ipple-session').middleware());");
 patch('app.js', 'global = Object.assign({}, userInfo);', '// Ipple: credentials are request-scoped; ignore global user configuration.');
 patch('util/request.js', "const axios = require('axios');", "const axios = require('axios');\nrequire('./ipple-session').install(axios);");

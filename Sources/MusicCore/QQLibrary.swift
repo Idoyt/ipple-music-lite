@@ -8,8 +8,10 @@ public struct QQPlaylistSummary: Codable, Sendable, Equatable, Identifiable {
     public var kind: String
     public var trackCount: Int64
     public var coverID: String?
+    // Older cache entries lack this key. An empty string records a confirmed empty QQ description.
+    public var description: String? = nil
     enum CodingKeys: String, CodingKey {
-        case id, name, kind, trackCount
+        case id, name, kind, trackCount, description
         case coverID = "coverId"
     }
 }
@@ -23,6 +25,13 @@ public struct QQLibraryPage: Codable, Sendable, Equatable {
     public var total: Int64
     public var hasMore: Bool
     public var sessionVersion: Int64
+    var locallyEdited: Bool? = nil
+}
+
+public struct QQCollectionPreview: Sendable {
+    public let page: QQLibraryPage
+    public let checkedAt: Date
+    public var needsPageBoundaryCheck: Bool { page.locallyEdited == true }
 }
 
 public struct QQImportPageInput: Encodable, Sendable {
@@ -83,6 +92,22 @@ public struct QQCollectionCursor: Codable, Sendable {
         self.sessionVersion = sessionVersion
     }
 
+    public mutating func applyFavoriteChange(added: Bool, inLoadedWindow: Bool) {
+        let delta = added ? 1 : -1
+        total = max(0, total + Int64(delta))
+        if hasMore, inLoadedWindow { nextOffset = max(0, nextOffset + delta) }
+        hasMore = hasMore && Int64(nextOffset) < total
+    }
+
+    public mutating func accept(_ page: QQLibraryPage, kind: QQLibraryKind) throws {
+        try accept(offset: page.offset, limit: page.limit, total: page.total, hasMore: page.hasMore,
+                   sessionVersion: page.sessionVersion, count: kind == .playlists ? page.playlists.count : page.tracks.count)
+    }
+
+    public mutating func markComplete() {
+        hasMore = false
+    }
+
     public mutating func accept(
         offset: Int, limit: Int, total: Int64, hasMore: Bool, sessionVersion: Int64, count: Int
     ) throws {
@@ -95,15 +120,16 @@ public struct QQCollectionCursor: Codable, Sendable {
         else { throw MusicAPIError(status: 409, code: "VERSION_CONFLICT") }
         self.sessionVersion = sessionVersion
         self.total = total
-        self.hasMore = hasMore
         nextOffset = offset + limit
+        self.hasMore = hasMore && Int64(nextOffset) < total
     }
 }
 
 extension MusicAPIClient {
-    public func qqFavoriteState(sourceID: String, ids: [String]) async throws -> QQFavoriteState {
+    public func qqFavoriteState(sourceID: String, ids: [String], reconcilingWrite: Bool = false) async throws -> QQFavoriteState {
         try await request(
-            "POST", ["api", "v1", "sources", sourceID, "qq-favorites", "check"], body: QQFavoriteCheck(ids: ids)
+            "POST", ["api", "v1", "sources", sourceID, "qq-favorites", "check"],
+            query: reconcilingWrite ? [.init(name: "reconcile", value: "1")] : [], body: QQFavoriteCheck(ids: ids)
         )
     }
 
@@ -116,12 +142,14 @@ extension MusicAPIClient {
     }
 
     public func qqLibrary(
-        sourceID: String, kind: QQLibraryKind, playlistID: String? = nil, offset: Int = 0, limit: Int = 50
+        sourceID: String, kind: QQLibraryKind, playlistID: String? = nil, offset: Int = 0, limit: Int = 50,
+        allowsCachedFallback: Bool = true
     ) async throws -> QQLibraryPage {
         var query: [URLQueryItem] = [
             .init(name: "kind", value: kind.rawValue), .init(name: "offset", value: String(offset)),
             .init(name: "limit", value: String(limit)),
         ]
+        if !allowsCachedFallback { query.append(.init(name: "fresh", value: "1")) }
         if let playlistID { query.append(.init(name: "playlist_id", value: playlistID)) }
         return try await request("GET", ["api", "v1", "sources", sourceID, "qq-library"], query: query)
     }

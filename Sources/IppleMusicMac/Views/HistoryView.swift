@@ -23,35 +23,42 @@ struct HistoryTrackRow: Equatable, Identifiable {
     }
 }
 
+struct HistoryListData {
+    let rows: [HistoryTrackRow]
+    let playableTracks: [LibraryTrack]
+    let sourceTracks: [SourceTrack]
+
+    init(rows: [HistoryTrackRow]) {
+        self.rows = rows
+        playableTracks = rows.compactMap(\.track)
+        sourceTracks = rows.map(\.sourceTrack)
+    }
+}
+
 struct HistoryView: View {
     @Environment(AppStore.self) private var store
     @Environment(\.workspaceIsActive) private var workspaceIsActive
-    @State private var scroll = QQCollectionScrollState()
     @State private var similarTrack: SourceTrack?
+    @State private var query = ""
+    @State private var playableOnly = false
     var source: SourceConnection?
+    var scroll: QQCollectionScrollState
 
     var body: some View {
-        let rows = HistoryTrackRow.load(from: store, sourceID: source?.id)
-        let tracks = rows.compactMap(\.track)
+        let list = store.historyList(sourceID: source?.id)
+        let rows = list.rows
+        let tracks = list.playableTracks
         let info = PlaylistPageInfo(
-            title: "听歌历史", coverID: nil, owner: store.user?.displayName, trackCount: Int64(rows.count),
+            title: "听歌历史", background: .standard, owner: store.user?.displayName,
+            description: "最近播放过的歌曲，按播放时间排列。", trackCount: Int64(rows.count),
             coverTrackID: rows.first(where: { $0.qqTrackID != nil })?.qqTrackID)
         PlaylistPage(sourceID: source?.id ?? "", info: info) {
-            Button {
-                if let first = tracks.first { Task { await store.player.play(first, inQueue: tracks) } }
-            } label: {
-                Label("播放全部", systemImage: "play.fill")
+            PlaylistActionBar(query: $query, playableOnly: $playableOnly, searchPrompt: "搜索听歌历史",
+                canPlay: !tracks.isEmpty,
+                onPlay: { if let first = tracks.first { Task { await store.player.play(first, inQueue: tracks) } } },
+                onRefresh: { Task { await store.refresh() } }) {
+                SystemCollectionFavorite()
             }
-            .disabled(tracks.isEmpty)
-            .accessibilityIdentifier("favorites.history-play-all")
-            Menu {
-                Button("刷新", systemImage: "arrow.clockwise") { Task { await store.refresh() } }
-                    .disabled(store.isLoading)
-            } label: {
-                Image(systemName: "ellipsis")
-            }
-            .menuIndicator(.hidden).help("更多历史操作")
-            .accessibilityLabel("更多历史操作")
         } content: {
             if rows.isEmpty {
                 if store.isLoading && store.lastSync == nil {
@@ -62,10 +69,16 @@ struct HistoryView: View {
                         description: Text("播放歌曲后，这里会显示你的听歌记录。"))
                 }
             } else {
-                trackList(rows)
+                let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                let filtered = list.rows.filter { row in
+                    let track = row.sourceTrack
+                    return (!playableOnly || track.isPlayable) && (term.isEmpty ||
+                        ([track.title, track.album] + track.artists).contains { $0.localizedStandardContains(term) })
+                }
+                if filtered.isEmpty { ContentUnavailableView("没有匹配的歌曲", systemImage: "magnifyingglass") }
+                else { trackList(HistoryListData(rows: filtered)) }
             }
         }
-        .task { await store.synchronize() }
         .onAppear { scroll.isActive = workspaceIsActive }
         .onDisappear { scroll.isActive = false }
         .onChange(of: workspaceIsActive) { _, active in scroll.isActive = active }
@@ -74,11 +87,12 @@ struct HistoryView: View {
         }
     }
 
-    private func trackList(_ rows: [HistoryTrackRow]) -> some View {
+    private func trackList(_ list: HistoryListData) -> some View {
+        let rows = list.rows
         let currentID = store.player.currentTrack?.id
         let currentRow = rows.firstIndex { $0.track != nil && $0.track?.id == currentID }
         return QQVirtualTrackList(
-            tracks: rows.map(\.sourceTrack), source: source, paginationOffset: rows.count, store: store,
+            tracks: list.sourceTracks, source: source, paginationOffset: rows.count, store: store,
             currentRow: currentRow, isPlaying: store.player.isPlaying,
             loadingRow: store.player.isLoading ? currentRow : nil,
             followingPlayback: false, followRequest: Self.followRequest, scrollState: scroll,
@@ -87,6 +101,7 @@ struct HistoryView: View {
             onPlay: { index in
                 if let track = rows[index].track { Task { await store.player.play(track) } }
             }, onNearEnd: {}, onFindSimilar: { similarTrack = $0 }, history: rows)
+            .withPlaylistHeader
     }
 
     private static let followRequest = UUID()
@@ -101,7 +116,7 @@ struct HistorySearchButton: View {
     private var text: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var matches: [HistoryTrackRow] {
         guard !text.isEmpty else { return [] }
-        return HistoryTrackRow.load(from: store, sourceID: sourceID).filter { row in
+        return store.historyList(sourceID: sourceID).rows.filter { row in
             guard let track = row.track else { return false }
             return ([track.title, track.album] + track.artists).contains { $0.localizedStandardContains(text) }
         }

@@ -36,8 +36,13 @@ final class WordLyricsView: NSView {
     private var onSeek: ((Double) -> Void)?
     private var ranges: [NSRange] = []
     private var fragments: [[NSRect]] = []
+    private var fragmentsValid = false
+    private var textLineRects: [NSRect] = []
     private var elements: [WordPressElement]?
     private var layoutWidth: CGFloat = 0
+    private var inkOriginX: CGFloat = 0
+    private var rasterizedScale: CGFloat = 0
+    private var rasterizedAppearance: NSAppearance.Name?
     private var measuredHeights: [CGFloat: CGFloat] = [:]
 
     override var isFlipped: Bool { true }
@@ -51,6 +56,7 @@ final class WordLyricsView: NSView {
         wantsLayer = true
         layer?.addSublayer(baseInk)
         layer?.addSublayer(accentClip)
+        accentClip.isHidden = true
         accentClip.addSublayer(accentInk)
         accentClip.mask = fillMask
         accentInk.mask = glyphMask
@@ -92,7 +98,7 @@ final class WordLyricsView: NSView {
                     string: text,
                     attributes: [
                         .font: NSFont.systemFont(ofSize: 20, weight: .semibold), .paragraphStyle: paragraph,
-                        .foregroundColor: NSColor.labelColor.withAlphaComponent(0.62),
+                        .foregroundColor: NSColor.labelColor,
                     ]))
             var offset = 0
             ranges = cue.words.map { word in
@@ -102,12 +108,13 @@ final class WordLyricsView: NSView {
             }
             elements = nil
             layoutWidth = 0
+            fragmentsValid = false
+            fragments.removeAll(keepingCapacity: true)
             measuredHeights.removeAll(keepingCapacity: true)
             invalidateInk()
         }
         if changed || seekingChanged {
             for element in elements ?? [] { element.setAccessibilityEnabled(canSeek) }
-            window?.invalidateCursorRects(for: self)
         }
     }
 
@@ -129,10 +136,19 @@ final class WordLyricsView: NSView {
     }
 
     private func updateLayout(width: CGFloat) {
-        guard abs(layoutWidth - width) > 0.25 || fragments.count != ranges.count else { return }
-        layoutWidth = width
+        let resolvedWidth = max(1, width)
+        guard abs(layoutWidth - resolvedWidth) > 0.25 else { return }
+        layoutWidth = resolvedWidth
+        fragmentsValid = false
         invalidateInk()
-        prepareTextLayout(width: width)
+        prepareTextLayout(width: resolvedWidth)
+        textLineRects = lyricTightLineRects(storage: storage, manager: manager, container: container, yOffset: 2)
+    }
+
+    private func ensureFragments() {
+        guard !fragmentsValid || fragments.count != ranges.count else { return }
+        fragmentsValid = true
+        prepareTextLayout(width: bounds.width)
         fragments = ranges.map { range in
             var rects: [NSRect] = []
             let glyphs = manager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
@@ -145,6 +161,28 @@ final class WordLyricsView: NSView {
             }
             return rects
         }
+    }
+
+    func containsText(at localPoint: NSPoint) -> Bool {
+        updateLayout(width: bounds.width)
+        return textLineRects.contains { $0.contains(localPoint) }
+    }
+
+    private func nearestWordIndex(at point: NSPoint) -> Int? {
+        var bestIndex: Int?
+        var bestDistance = CGFloat.greatestFiniteMagnitude
+        for (index, rects) in fragments.enumerated() {
+            for rect in rects {
+                let dx = point.x < rect.minX ? rect.minX - point.x : point.x > rect.maxX ? point.x - rect.maxX : 0
+                let dy = point.y < rect.minY ? rect.minY - point.y : point.y > rect.maxY ? point.y - rect.maxY : 0
+                let distance = hypot(dx, dy)
+                if distance < bestDistance {
+                    bestDistance = distance
+                    bestIndex = index
+                }
+            }
+        }
+        return bestIndex
     }
 
     override func layout() {
@@ -178,6 +216,7 @@ final class WordLyricsView: NSView {
     private func screenFrame(for index: Int) -> NSRect {
         guard let window else { return .zero }
         updateLayout(width: bounds.width)
+        ensureFragments()
         guard fragments.indices.contains(index) else { return .zero }
         let rect = fragments[index].reduce(NSRect.null) { $0.union($1) }
         return rect.isNull ? .zero : window.convertToScreen(convert(rect, to: nil))
@@ -191,12 +230,15 @@ final class WordLyricsView: NSView {
 
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
+        guard let window, rasterizedScale != 0, window.backingScaleFactor != rasterizedScale else { return }
         invalidateInk()
     }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        invalidateInk()
+        guard window != nil, let rasterizedAppearance else { return }
+        let match = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua])
+        if match != rasterizedAppearance { invalidateInk() }
     }
 
     @objc private func systemColorsChanged() { invalidateInk() }
@@ -204,13 +246,19 @@ final class WordLyricsView: NSView {
     private func invalidateInk() {
         baseInk.contents = nil
         glyphMask.contents = nil
+        accentClip.isHidden = true
         needsFillUpdate = true
         needsDisplay = true
     }
 
     private func updateFill(_ cue: LyricCue, at time: Double) {
         fillMask.sublayers = nil
-        guard time >= cue.time, time < endTime else { return }
+        guard time >= cue.time, time < endTime else {
+            accentClip.isHidden = true
+            glyphMask.contents = nil
+            return
+        }
+        ensureFragments()
         let animates = isPlaying && window != nil
         let start = CACurrentMediaTime()
         for (word, pieces) in zip(cue.words, fragments) {
@@ -224,7 +272,7 @@ final class WordLyricsView: NSView {
                 if fraction > 0 || (animates && elapsed < endTime) {
                     let box = CALayer()
                     box.anchorPoint = .zero
-                    box.position = piece.origin
+                    box.position = CGPoint(x: piece.origin.x - inkOriginX, y: piece.origin.y)
                     box.backgroundColor = CGColor(gray: 1, alpha: 1)
                     let end = min(elapsed + duration, endTime)
                     let remaining = end - max(elapsed, time)
@@ -246,24 +294,30 @@ final class WordLyricsView: NSView {
                 elapsed += portion
             }
         }
+        let hasBoxes = fillMask.sublayers?.isEmpty == false
+        accentClip.isHidden = !hasBoxes
+        glyphMask.contents = hasBoxes ? baseInk.contents : nil
     }
 
-    private func rasterize(color: NSColor, size: NSSize) -> CGImage? {
+    private func rasterize(rect: NSRect) -> CGImage? {
         let scale = window?.backingScaleFactor ?? 2
+        rasterizedScale = scale
+        rasterizedAppearance = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua])
         guard
             let context = CGContext(
-                data: nil, width: max(1, Int(ceil(size.width * scale))),
-                height: max(1, Int(ceil(size.height * scale))), bitsPerComponent: 8, bytesPerRow: 0,
+                data: nil, width: max(1, Int(ceil(rect.width * scale))),
+                height: max(1, Int(ceil(rect.height * scale))), bitsPerComponent: 8, bytesPerRow: 0,
                 space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
         else { return nil }
         context.scaleBy(x: scale, y: scale)
-        context.translateBy(x: 0, y: size.height)
+        context.translateBy(x: -rect.minX, y: rect.height)
         context.scaleBy(x: 1, y: -1)
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
-        storage.addAttribute(.foregroundColor, value: color, range: NSRange(location: 0, length: storage.length))
-        manager.drawGlyphs(forGlyphRange: manager.glyphRange(for: container), at: NSPoint(x: 0, y: 2))
-        NSGraphicsContext.restoreGraphicsState()
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
+            manager.drawGlyphs(forGlyphRange: manager.glyphRange(for: container), at: NSPoint(x: 0, y: 2))
+            NSGraphicsContext.restoreGraphicsState()
+        }
         return context.makeImage()
     }
 
@@ -275,17 +329,22 @@ final class WordLyricsView: NSView {
         guard let cue, bounds.width > 0, storage.length > 0 else { return }
         if baseInk.contents == nil {
             prepareTextLayout(width: bounds.width)
-            let size = NSSize(width: bounds.width, height: ceil(manager.usedRect(for: container).height) + 4)
-            let frame = NSRect(origin: .zero, size: size)
-            baseInk.frame = frame
+            let used = manager.usedRect(for: container)
+            let originX = max(0, min(bounds.width - 1, floor(used.minX - 4)))
+            let maxX = min(bounds.width, max(originX + 1, ceil(used.maxX + 4)))
+            let inkFrame = NSRect(
+                x: originX, y: 0, width: ceil(maxX - originX), height: ceil(used.height) + 4)
+            let localBounds = CGRect(origin: .zero, size: inkFrame.size)
+            inkOriginX = originX
+            baseInk.frame = inkFrame
             baseInk.opacity = centered ? 0.62 : 0.42
-            accentClip.frame = frame
-            accentInk.frame = frame
-            glyphMask.frame = frame
-            fillMask.frame = frame
-            let glyphs = rasterize(color: NSColor.labelColor.withAlphaComponent(1), size: size)
+            accentClip.frame = inkFrame
+            accentInk.frame = localBounds
+            glyphMask.frame = localBounds
+            fillMask.frame = localBounds
+            let glyphs = rasterize(rect: inkFrame)
             baseInk.contents = glyphs
-            glyphMask.contents = glyphs
+            glyphMask.contents = accentClip.isHidden ? nil : glyphs
             accentInk.backgroundColor = NSColor.controlAccentColor.cgColor
             rasterizationCount += 1
         }
@@ -295,17 +354,56 @@ final class WordLyricsView: NSView {
         updateFill(cue, at: time)
     }
 
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, alphaValue > 0 else { return nil }
+        let local = convert(point, from: superview)
+        return containsText(at: local) ? self : nil
+    }
+
     override func mouseDown(with event: NSEvent) {
-        guard canSeek, let cue, !cue.words.isEmpty else { return }
         let point = convert(event.locationInWindow, from: nil)
+        guard containsText(at: point) else {
+            super.mouseDown(with: event)
+            return
+        }
+        guard canSeek, let cue, !cue.words.isEmpty else { return }
+        ensureFragments()
         if let index = fragments.firstIndex(where: { $0.contains { $0.contains(point) } }) {
             onSeek?(max(cue.words[index].time, 0))
+        } else if let nearest = nearestWordIndex(at: point) {
+            onSeek?(max(cue.words[nearest].time, 0))
         } else {
             onSeek?(max(cue.time, 0))
         }
     }
+}
 
-    override func resetCursorRects() {
-        if canSeek { addCursorRect(bounds, cursor: .pointingHand) }
+/// Computes tight visual bounding rects for each non-empty wrapped line (excluding leading/trailing whitespace).
+func lyricTightLineRects(
+    storage: NSTextStorage, manager: NSLayoutManager, container: NSTextContainer, yOffset: CGFloat = 0
+) -> [NSRect] {
+    let allGlyphs = manager.glyphRange(for: container)
+    guard allGlyphs.length > 0 else { return [] }
+    let nsString = storage.string as NSString
+    let whitespace = CharacterSet.whitespacesAndNewlines
+    var rects: [NSRect] = []
+    manager.enumerateLineFragments(forGlyphRange: allGlyphs) { _, _, _, lineGlyphRange, _ in
+        let charRange = manager.characterRange(forGlyphRange: lineGlyphRange, actualGlyphRange: nil)
+        guard charRange.length > 0 else { return }
+        var start = charRange.location
+        var end = NSMaxRange(charRange)
+        while start < end, let scalar = UnicodeScalar(nsString.character(at: start)), whitespace.contains(scalar) {
+            start += 1
+        }
+        while end > start, let scalar = UnicodeScalar(nsString.character(at: end - 1)), whitespace.contains(scalar) {
+            end -= 1
+        }
+        guard end > start else { return }
+        let trimmedGlyphs = manager.glyphRange(
+            forCharacterRange: NSRange(location: start, length: end - start), actualCharacterRange: nil)
+        guard trimmedGlyphs.length > 0 else { return }
+        let rect = manager.boundingRect(forGlyphRange: trimmedGlyphs, in: container).offsetBy(dx: 0, dy: yOffset)
+        if !rect.isEmpty { rects.append(rect) }
     }
+    return rects
 }

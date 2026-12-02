@@ -12,6 +12,9 @@ struct PlaybackToggleSymbol: NSViewRepresentable {
     func updateNSView(_ view: PlaybackToggleSurface, context: Context) {
         view.update(isPlaying: isPlaying, pointSize: pointSize, animate: animate, isActive: isActive)
     }
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: PlaybackToggleSurface, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
+    }
     static func dismantleNSView(_ view: PlaybackToggleSurface, coordinator: ()) { view.stop() }
 }
 

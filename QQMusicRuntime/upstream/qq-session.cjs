@@ -33,7 +33,10 @@ function parse(cookie = '') {
 function rewrite(data, session) {
     if (!data || typeof data !== 'object') return;
     for (const [key, value] of Object.entries(data)) {
-        if (key === 'uin' || key === 'loginUin') data[key] = session.uin;
+        if (key === 'uin' || key === 'loginUin') {
+            // Keep the numeric owner type when a read endpoint requires it.
+            data[key] = Number.isSafeInteger(value) && String(value) === session.uin ? value : session.uin;
+        }
         else if (key === 'g_tk') data[key] = session.gtk;
         else if (value && typeof value === 'object') rewrite(value, session);
     }
@@ -169,6 +172,14 @@ function middleware() {
             }
             else if (ctx.path === '/ipple/qq/recommendations' && ctx.method === 'GET') {
                 try { ctx.body = await require('./ipple-recommendations').read(require('axios'), session, ctx.query); }
+                catch (error) { ctx.body = { state: error.state || 'unavailable' }; }
+            }
+            else if (ctx.path === '/ipple/qq/playlist-favorite' && ctx.method === 'POST') {
+                try { ctx.body = await require('./ipple-favorites').playlistFavorite(require('axios'), session, ctx.request.body); }
+                catch (error) { ctx.body = { state: error.state || 'unavailable' }; }
+            }
+            else if (ctx.path === '/ipple/qq/album-favorite' && ctx.method === 'POST') {
+                try { ctx.body = await require('./ipple-favorites').albumFavorite(require('axios'), session, ctx.request.body); }
                 catch (error) { ctx.body = { state: error.state || 'unavailable' }; }
             }
             else if (ctx.path === '/ipple/qq/favorites' && ctx.method === 'POST') {

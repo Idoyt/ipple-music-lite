@@ -80,7 +80,7 @@ final class CachedAudioAsset: NSObject, AVAssetResourceLoaderDelegate, @unchecke
                 offset += Int64(count)
             } else {
                 let next = segments.filter { $0.offset > offset }.map(\.offset).min() ?? end
-                let count = Int(min(256 * 1024, min(end, next) - offset))
+                let count = Int(min(1024 * 1024, min(end, next) - offset))
                 let loaded = try await client.audioRange(resource, offset: offset, length: count)
                 guard loaded.matches(metadata) else { throw MusicAPIError(status: 0, code: "AUDIO_CHANGED") }
                 guard !request.isCancelled else { throw CancellationError() }

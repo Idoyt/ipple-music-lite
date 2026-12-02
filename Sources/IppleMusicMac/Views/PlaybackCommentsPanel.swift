@@ -82,7 +82,7 @@ struct PlaybackCommentsControl: View {
                             .font(.system(size: 8, weight: .semibold, design: .rounded))
                             .fixedSize(horizontal: true, vertical: false)
                             .monospacedDigit().padding(.horizontal, 3).padding(.vertical, 1)
-                            .background(.ultraThinMaterial, in: Capsule())
+                            .background(.white.opacity(0.18), in: Capsule())
                             .offset(x: 4, y: 2).allowsHitTesting(false)
                             .accessibilityHidden(true)
                     }
@@ -124,7 +124,6 @@ struct PlaybackCommentsPanel: View {
     let binding: LibraryBinding
     let trackTitle: String
     let identity: String
-    let onClose: () -> Void
     @State private var nearEnd = false
 
     private struct PageRequest: Equatable {
@@ -134,17 +133,12 @@ struct PlaybackCommentsPanel: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("歌曲评论").font(.headline)
-                    Text(trackTitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                }
-                Spacer()
-                Button(action: onClose) {
-                    Image(systemName: "xmark").frame(width: 24, height: 24)
-                }.buttonStyle(.plain).accessibilityLabel("关闭评论")
-                    .accessibilityIdentifier("player-details.comments.close")
-            }.padding(16)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("歌曲评论").font(.headline)
+                Text(trackTitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(16)
             if model.isPrepared(for: identity) {
                 commentList
             } else {

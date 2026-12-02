@@ -22,8 +22,9 @@ async function read(axios, session, query) {
     if (query.kind === 'playlists') {
         const data = await rpc(axios, session, 'music.musicasset.PlaylistBaseRead', 'GetPlaylistByUin', { uin: session.uin });
         if (!Array.isArray(data.v_playlist) || data.v_playlist.length > 10000) throw new LibraryFailure('unavailable');
-        return { items: data.v_playlist.slice(offset, offset + limit), total: data.v_playlist.length,
-            has_more: offset + limit < data.v_playlist.length };
+        const items = data.v_playlist.slice(offset, offset + limit);
+        return { items, total: data.v_playlist.length,
+            has_more: items.length > 0 && offset + limit < data.v_playlist.length };
     }
     if (!['favorites', 'playlist'].includes(query.kind)) throw new LibraryFailure('invalid');
     const favorites = query.kind === 'favorites';
@@ -36,6 +37,7 @@ async function read(axios, session, query) {
     if (!Array.isArray(data.songlist)) throw new LibraryFailure('unavailable');
     const total = Number(data.total_song_num ?? data.songlist_size);
     if (!Number.isSafeInteger(total) || total < 0) throw new LibraryFailure('unavailable');
-    return { items: data.songlist, playlist: data.dirinfo || {}, total, has_more: offset + data.songlist.length < total };
+    return { items: data.songlist, playlist: data.dirinfo || {}, total,
+        has_more: data.songlist.length > 0 && offset + limit < total };
 }
 module.exports = { read, rpc, LibraryFailure };

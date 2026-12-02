@@ -88,9 +88,15 @@ struct SourceCover: View {
             pixels: min(Int(size * 2), 512), active: workspaceIsActive)
     }
     var body: some View {
+        let requested = request
+        let cached: DecodedCoverBitmap? = {
+            guard workspaceIsActive, let coverID = resolvedCoverID, !coverID.isEmpty else { return nil }
+            return store.cachedCoverImage(sourceID: sourceID, coverID: coverID, maximumPixelSize: requested.pixels)
+        }()
+        let displayed = (loadedRequest == requested ? image : nil) ?? cached
         Group {
-            if let image {
-                Image(decorative: image.cgImage, scale: 1).resizable().scaledToFill()
+            if let displayed {
+                Image(decorative: displayed.cgImage, scale: 1).resizable().scaledToFill()
             } else {
                 TrackArtwork(title: "", size: size)
             }
@@ -102,12 +108,17 @@ struct SourceCover: View {
             else { return }
             trackCover = (lookup, track.coverID)
         }
-        .task(id: request) {
+        .task(id: requested) {
             guard workspaceIsActive else {
                 onLoadingChange?(false)
                 return
             }
-            let requested = request
+            if let hit = cached {
+                if image !== hit { image = hit }
+                if loadedRequest != requested { loadedRequest = requested }
+                onLoadingChange?(false)
+                return
+            }
             guard loadedRequest != requested else { return }
             image = nil
             guard let coverID = resolvedCoverID, !coverID.isEmpty else {
@@ -116,8 +127,10 @@ struct SourceCover: View {
             }
             onLoadingChange?(true)
             defer { if !Task.isCancelled { onLoadingChange?(false) } }
+            // Decode immediately on the background worker so JPEG decode & color conversion never
+            // stall CA::Render::prepare_image on the main thread during 120Hz scrolling.
             if let decoded = await store.coverImage(
-                sourceID: sourceID, coverID: coverID, maximumPixelSize: requested.pixels, timing: .onDisplay)
+                sourceID: sourceID, coverID: coverID, maximumPixelSize: requested.pixels, timing: .immediate)
             {
                 guard !Task.isCancelled else { return }
                 image = decoded
@@ -149,13 +162,17 @@ struct SourceDetailView: View {
     @State private var title = "正在读取…"
     @State private var tracks: [SourceTrack] = []
     @State private var albums: [SourceAlbum] = []
+    @State private var selectedAlbum: SourceAlbum?
     @State private var error: String?
     @State private var importing = false
     var body: some View {
-        if case .playlist(let id) = selection, source.kind == "qq" {
+        if case .album(let id) = selection {
+            AlbumDetailView(source: source, albumID: id).id(id)
+        } else if case .playlist(let id) = selection, source.kind == "qq" {
             QQSourcePlaylistSheet(source: source, playlistID: id, info: playlistInfo)
         } else {
             legacyDetail
+                .sheet(item: $selectedAlbum) { album in AlbumDetailView(source: source, albumID: album.id) }
         }
     }
 
@@ -171,7 +188,7 @@ struct SourceDetailView: View {
                 LazyVStack {
                     ForEach(tracks) { SourceTrackRow(track: $0, source: source) }
                     ForEach(albums) { album in
-                        Button(album.name ?? album.title ?? "专辑") { Task { await loadAlbum(album.id) } }.padding(10)
+                        Button(album.name ?? album.title ?? "专辑") { selectedAlbum = album }.padding(10)
                     }
                 }
             }
@@ -192,7 +209,7 @@ struct SourceDetailView: View {
     private func load() async {
         do {
             switch selection {
-            case .album(let id): await loadAlbum(id)
+            case .album: break
             case .artist(let id):
                 let artist = try await store.api.sourceArtist(id: source.id, resourceID: id)
                 title = artist.name
@@ -202,14 +219,6 @@ struct SourceDetailView: View {
                 title = playlist.name ?? playlist.title ?? "来源歌单"
                 tracks = playlist.tracks
             }
-        } catch { self.error = error.localizedDescription }
-    }
-    private func loadAlbum(_ id: String) async {
-        do {
-            let album = try await store.api.sourceAlbum(id: source.id, resourceID: id)
-            title = album.name ?? album.title ?? "专辑"
-            tracks = album.tracks ?? []
-            albums = []
         } catch { self.error = error.localizedDescription }
     }
 }

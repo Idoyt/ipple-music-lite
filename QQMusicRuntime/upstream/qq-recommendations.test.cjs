@@ -92,3 +92,72 @@ test('recommendation errors are not empty successes; signature errors are not ac
     }
     await assert.rejects(read({ post: async () => good({ tracks: [] }) }, session, { kind: 'guess_like' }), e => e.state === 'unavailable');
 });
+
+const playlistCard = (id, extra = {}) => ({ type: 500, subtype: 0, id, title: `List ${id}`, cover: 'https://qpic.y.qq.com/cover.jpg', ...extra });
+
+test('personalized playlists use the isolated account feed and a true upstream page', async () => {
+    for (const account of [session, sessions.parse('uin=67890; qm_keyst=second')]) {
+        await sessions.storage.run(account, async () => {
+            const axios = { post: async (url, body, options) => {
+                const request = sessions.decorate({ url, data: body, ...options });
+                assert.equal(request.headers.Cookie, account.cookie);
+                assert.equal(request.data.comm.uin, account.uin);
+                assert.equal(body.recommendation.module, 'music.recommend.RecommendFeed');
+                assert.equal(body.recommendation.method, 'get_recommend_feed');
+                assert.equal(body.recommendation.param.page, 2);
+                return feed([playlistCard('123'), playlistCard('123'), playlistCard('456'),
+                    playlistCard('999', { subtype: 510 }), playlistCard('888', { type: 300 }),
+                    playlistCard('bad'), playlistCard('777', { title: '  ' })]);
+            } };
+            const result = await read(axios, account, { kind: 'personalized_playlists', page: 2, limit: 12 });
+            assert.deepEqual(result.items.map(x => x.id), ['123', '456']);
+            assert.equal(result.next_page, 3);
+            assert.equal(result.has_more, true);
+            assert.deepEqual(Object.keys(result.items[0]), ['id', 'title', 'subtitle', 'cover']);
+        });
+    }
+});
+
+test('personal feed refresh requests page one again without substituting public recommendations', async () => {
+    let calls = 0;
+    const axios = { post: async (_, body) => {
+        assert.equal(body.recommendation.param.page, 1);
+        return feed([playlistCard(String(++calls))]);
+    } };
+    const first = await read(axios, session, { kind: 'personalized_playlists' });
+    const next = await read(axios, session, { kind: 'personalized_playlists' });
+    assert.notEqual(first.items[0].id, next.items[0].id);
+});
+
+test('personal feed validates cursors, stops at empty pages and bounds the session', async () => {
+    let calls = 0;
+    const axios = { post: async () => { calls++; return feed([]); } };
+    for (const page of [0, -1, 1.5, 51, 'oops'])
+        await assert.rejects(read(axios, session, { kind: 'personalized_playlists', page: String(page) }), e => e.state === 'invalid');
+    await assert.rejects(read(axios, { uin: '0', cookie: '' }, { kind: 'personalized_playlists' }), e => e.state === 'expired');
+    assert.equal(calls, 0);
+    await assert.rejects(read(axios, session, { kind: 'personalized_playlists' }), e => e.state === 'unavailable');
+    assert.deepEqual(await read(axios, session, { kind: 'personalized_playlists', page: 2 }), { items: [], next_page: null, has_more: false });
+    const last = await read({ post: async () => feed([playlistCard('123')]) }, session, { kind: 'personalized_playlists', page: 50 });
+    assert.equal(last.next_page, null);
+    assert.equal(last.has_more, false);
+    await assert.rejects(read({ post: async () => good({}) }, session, { kind: 'personalized_playlists' }), e => e.state === 'unavailable');
+});
+
+test('personal feed skips video-only pages without treating them as the end', async () => {
+    const pages = [];
+    const axios = { post: async (_, body) => {
+        const page = body.recommendation.param.page; pages.push(page);
+        return feed([page === 3 ? playlistCard('123') : playlistCard('456', { type: 300 })]);
+    } };
+    const result = await read(axios, session, { kind: 'personalized_playlists', page: 2, limit: 12 });
+    assert.deepEqual(pages, [2, 3]);
+    assert.deepEqual(result.items.map(x => x.id), ['123']);
+    assert.equal(result.next_page, 4);
+    assert.equal(result.has_more, true);
+    const emptyCalls = [];
+    const empty = await read({ post: async (_, body) => { emptyCalls.push(body.recommendation.param.page); return feed([]); } },
+        session, { kind: 'personalized_playlists', page: 48 });
+    assert.deepEqual(emptyCalls, [48, 49, 50]);
+    assert.equal(empty.next_page, null);
+});

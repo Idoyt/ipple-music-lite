@@ -1,7 +1,8 @@
 import Foundation
+import Observation
 
 /// Account-scoped recommendation metadata survives view recreation; radio refills bypass this cache.
-@MainActor
+@MainActor @Observable
 public final class RecommendationCache {
     private struct Key: Hashable {
         var scope: String
@@ -16,11 +17,12 @@ public final class RecommendationCache {
         var task: Task<SourceDiscovery, Error>
     }
     private var pages: [Key: SourceDiscovery] = [:]
-    private var requests: [Key: Request] = [:]
+    @ObservationIgnored private var requests: [Key: Request] = [:]
     private var completedDaily: [Key: SourceDiscovery] = [:]
-    private var consumedRadio = Set<String>()
-    private var scopeIDs: [String: UUID] = [:]
-    private var artwork: [String: (current: SourceTrack, next: SourceTrack?)] = [:]
+    @ObservationIgnored private var consumedRadio = Set<String>()
+    @ObservationIgnored private var scopeIDs: [String: UUID] = [:]
+    @ObservationIgnored private var artwork: [String: (current: SourceTrack, next: SourceTrack?)] = [:]
+    @ObservationIgnored private var checkAfter: [Key: Date] = [:]
     private let now: @MainActor () -> Date
 
     public init(now: @escaping @MainActor () -> Date = { Date() }) { self.now = now }
@@ -31,6 +33,7 @@ public final class RecommendationCache {
         pages = pages.filter { scopes.contains($0.key.scope) }
         completedDaily = completedDaily.filter { scopes.contains($0.key.scope) }
         for (key, request) in requests where !scopes.contains(key.scope) { request.task.cancel() }
+        checkAfter = checkAfter.filter { scopes.contains($0.key.scope) }
         requests = requests.filter { scopes.contains($0.key.scope) }
         consumedRadio.formIntersection(scopes)
         scopeIDs = scopeIDs.filter { scopes.contains($0.key) }
@@ -39,6 +42,8 @@ public final class RecommendationCache {
 
     private func pruneDays() {
         let day = QQRecommendationDay.key(for: now())
+        guard pages.keys.contains(where: { !$0.day.isEmpty && $0.day != day })
+            || requests.keys.contains(where: { !$0.day.isEmpty && $0.day != day }) else { return }
         pages = pages.filter { $0.key.day.isEmpty || $0.key.day == day }
         completedDaily = completedDaily.filter { $0.key.day == day }
         for (key, request) in requests where !key.day.isEmpty && key.day != day { request.task.cancel() }
@@ -49,6 +54,97 @@ public final class RecommendationCache {
         Key(
             scope: scope, sourceID: sourceID, mode: mode.rawValue,
             day: mode == .daily ? QQRecommendationDay.key(for: now()) : "", offset: offset, limit: limit)
+    }
+
+    public func displayedPage(sourceID: String, scope: String, mode: DiscoveryMode) -> SourceDiscovery? {
+        guard let limit = mode.homeLimit else { return nil }
+        let key = key(scope: scope, sourceID: sourceID, mode: mode, limit: limit)
+        if mode == .daily, let complete = completedDaily[key] { return complete }
+        return pages[key]
+    }
+
+    /// Publish the disk snapshot before waiting for QQ. A request belongs to the account, so
+    /// a second view (or a quick tab switch) can join it without cancelling the first load.
+    public func refreshHome(client: MusicAPIClient, source: SourceConnection, scope: String,
+                            mode: DiscoveryMode, force: Bool = false) async throws {
+        guard let limit = mode.homeLimit else { throw MusicAPIError(status: 400, code: "INVALID_INPUT") }
+        if mode == .daily {
+            _ = try await preview(client: client, sourceID: source.id, scope: scope, mode: mode)
+            return
+        }
+        let key = key(scope: scope, sourceID: source.id, mode: mode, limit: limit)
+        if let pending = requests[key] { _ = try await pending.task.value; return }
+        if !force, pages[key] != nil, let deadline = checkAfter[key], now() < deadline { return }
+        let id = UUID()
+        let task = Task {
+            defer { if requests[key]?.id == id { requests[key] = nil } }
+            if pages[key] == nil, let cached = await client.cachedDiscovery(source: source, mode: mode) {
+                try Task.checkCancellation()
+                pages[key] = cached.page
+                // A wall-clock correction should not keep a future-dated file fresh indefinitely.
+                let deadline = min(now(), cached.checkedAt).addingTimeInterval(300)
+                checkAfter[key] = deadline
+                if !force, now() < deadline { return cached.page }
+            }
+            try Task.checkCancellation()
+            do {
+                let fresh = try await client.discoverSource(id: source.id, mode: mode, limit: limit, allowsCachedFallback: false)
+                try Task.checkCancellation()
+                guard fresh.isHomePage(for: mode, version: source.version) else {
+                    throw MusicAPIError(status: 502, code: "SOURCE_UNAVAILABLE")
+                }
+                var displayed = fresh
+                if mode == .personalizedPlaylists, !force, let previous = pages[key] {
+                    // Keep previously browsed cards available and avoid shrinking the horizontal scroll range.
+                    var seen = Set(fresh.playlists.map(\.id))
+                    displayed.playlists += previous.playlists.filter { seen.insert($0.id).inserted }
+                    displayed.playlists = Array(displayed.playlists.prefix(120))
+                    displayed.nextPage = max(fresh.nextPage ?? 2, previous.nextPage ?? 2)
+                    displayed.hasMore = displayed.playlists.count < 120
+                    if !displayed.hasMore { displayed.nextPage = nil }
+                }
+                if pages[key] != displayed { pages[key] = displayed }
+                checkAfter[key] = now().addingTimeInterval(300)
+                return fresh
+            } catch {
+                try Task.checkCancellation()
+                guard let previous = pages[key], !(force && mode == .personalizedPlaylists) else { throw error }
+                checkAfter[key] = now().addingTimeInterval(30)
+                return previous
+            }
+        }
+        requests[key] = Request(id: id, task: task)
+        _ = try await task.value
+    }
+
+    /// Append the next QQ feed page without replacing cards already on screen.
+    public func loadMorePlaylists(client: MusicAPIClient, source: SourceConnection, scope: String) async throws {
+        let mode = DiscoveryMode.personalizedPlaylists
+        let key = key(scope: scope, sourceID: source.id, mode: mode, limit: mode.homeLimit!)
+        if let pending = requests[key] { _ = try await pending.task.value; return }
+        guard let previous = pages[key], previous.hasMore, let nextPage = previous.nextPage else { return }
+        let id = UUID()
+        let task = Task {
+            defer { if requests[key]?.id == id { requests[key] = nil } }
+            let fresh = try await client.discoverSource(id: source.id, mode: mode, limit: previous.limit,
+                                                       allowsCachedFallback: false, page: nextPage)
+            try Task.checkCancellation()
+            guard fresh.sessionVersion == source.version, fresh.offset == (nextPage - 1) * previous.limit,
+                  fresh.limit == previous.limit, fresh.playlists.count <= previous.limit,
+                  !fresh.hasMore || (nextPage + 1...min(51, nextPage + 3)).contains(fresh.nextPage ?? 0) else {
+                throw MusicAPIError(status: 502, code: "SOURCE_UNAVAILABLE")
+            }
+            var result = previous
+            var seen = Set(previous.playlists.map(\.id))
+            let additions = fresh.playlists.filter { seen.insert($0.id).inserted }
+            result.playlists = Array((previous.playlists + additions).prefix(120))
+            result.hasMore = fresh.hasMore && !additions.isEmpty && result.playlists.count < 120
+            result.nextPage = result.hasMore ? fresh.nextPage : nil
+            if pages[key] != result { pages[key] = result }
+            return result
+        }
+        requests[key] = Request(id: id, task: task)
+        _ = try await task.value
     }
 
     public func preview(client: MusicAPIClient, sourceID: String, scope: String, mode: DiscoveryMode) async throws

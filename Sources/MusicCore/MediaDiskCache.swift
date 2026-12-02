@@ -37,10 +37,15 @@ public actor MediaDiskCache {
         var id = UUID()
         var task: Task<Data, any Error>
     }
+    private struct LyricFlight {
+        var id = UUID()
+        var task: Task<SourceLyrics, any Error>
+    }
     private let directory: URL
     private let legacyDirectory: URL?
     private var entries: [String: Entry] = [:]
     private var flights: [String: Flight] = [:]
+    private var lyricFlights: [String: LyricFlight] = [:]
     private var limitBytes = defaultBytes
     private var usedBytes: Int64 = 0
     private var loaded = false
@@ -97,6 +102,8 @@ public actor MediaDiskCache {
         epoch.advance()
         for value in flights.values { value.task.cancel() }
         flights = [:]
+        for value in lyricFlights.values { value.task.cancel() }
+        lyricFlights = [:]
     }
 
     public func data(
@@ -146,13 +153,51 @@ public actor MediaDiskCache {
         }
     }
 
+    /// Cache complete lyrics without double-decoding on hits or re-decoding on misses.
+    public func lyrics(
+        namespace: [String], load loader: @escaping @Sendable () async throws -> SourceLyrics
+    ) async throws -> SourceLyrics {
+        do { try load() } catch { return try await loader() }
+        let key = try key(.lyrics, namespace)
+        if let data = try? read(key, kind: .lyrics, validating: false) {
+            if let lyric = try? MusicJSON.decoder().decode(SourceLyrics.self, from: data),
+                !lyric.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            {
+                return lyric
+            }
+            try? remove(key)
+        }
+        if let flight = lyricFlights[key], !flight.task.isCancelled {
+            return try await flight.task.value
+        }
+        let expected = revision
+        let flight = LyricFlight(task: Task { try await loader() })
+        lyricFlights[key] = flight
+        do {
+            let lyric = try await flight.task.value
+            let ownsFlight = lyricFlights[key]?.id == flight.id
+            if ownsFlight { lyricFlights[key] = nil }
+            if ownsFlight, revision == expected, !flight.task.isCancelled,
+                !lyric.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                let encoded = try? MusicJSON.encoder().encode(lyric),
+                !encoded.isEmpty, encoded.count <= 16 * 1_024 * 1_024
+            {
+                try? insert(encoded, key: key, kind: .lyrics)
+            }
+            return lyric
+        } catch {
+            if lyricFlights[key]?.id == flight.id { lyricFlights[key] = nil }
+            throw error
+        }
+    }
+
     public func audioSegments(namespace: [String]) throws -> [AudioCacheSegment] {
         try load()
         return try [AudioCacheSlot.prefix, .interrupted].compactMap { slot in
             let key = try key(.audio, namespace + [slot.rawValue])
-            // Decode/validate the bounded base64 payload once, rather than once in read() and again here.
+            // Decode/validate the bounded payload once, rather than once in read() and again here.
             guard let data = try read(key, kind: .audio, validating: false) else { return nil }
-            guard let segment = try? JSONDecoder().decode(AudioCacheSegment.self, from: data), segment.isValid else {
+            guard let segment = AudioCacheSegment.decode(from: data), segment.isValid else {
                 try? remove(key)
                 return nil
             }
@@ -204,7 +249,7 @@ public actor MediaDiskCache {
         case .lyrics:
             guard let lyric = try? MusicJSON.decoder().decode(SourceLyrics.self, from: data) else { return false }
             return !lyric.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        case .audio: return (try? JSONDecoder().decode(AudioCacheSegment.self, from: data))?.isValid == true
+        case .audio: return AudioCacheSegment.isValidEncoded(data)
         }
     }
     private func load() throws {
@@ -216,6 +261,7 @@ public actor MediaDiskCache {
         }
         try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let configURL = directory.appendingPathComponent("config.json")
+        var needsConfigWrite = true
         if let data = try? Data(contentsOf: configURL),
             let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
             let limit = raw["limitBytes"] as? NSNumber
@@ -228,17 +274,17 @@ public actor MediaDiskCache {
                 limitBytes = min((old / 1_000_000) * Self.bytesPerMegabyte, Self.maximumBytes)
             } else {
                 limitBytes = min(max(old, 0), Self.maximumBytes)
+                if version == 3 && limitBytes == old { needsConfigWrite = false }
             }
         }
         entries = [:]
         usedBytes = 0
-        for url in try fm.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey])
-        {
-            let values = try url.resourceValues(forKeys: [
-                .isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey,
-            ])
+        let scanKeys: Set<URLResourceKey> = [
+            .isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey,
+            .fileSizeKey, .totalFileAllocatedSizeKey,
+        ]
+        for url in try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(scanKeys)) {
+            let values = try url.resourceValues(forKeys: scanKeys)
             guard values.isRegularFile == true, values.isSymbolicLink != true else { continue }
             if url.pathExtension == "partial" {
                 try? fm.removeItem(at: url)
@@ -247,14 +293,16 @@ public actor MediaDiskCache {
             guard let kind = MediaCacheKind(rawValue: url.pathExtension),
                 [64, 129].contains(url.deletingPathExtension().lastPathComponent.count)
             else { continue }
-            let size = try fileSize(url)
+            let size = Int64(max(values.fileSize ?? 0, values.totalFileAllocatedSize ?? 0))
             entries[url.lastPathComponent] = Entry(
                 kind: kind, size: size, accessed: values.contentModificationDate ?? .distantPast)
             usedBytes += size
         }
         try trim(to: limitBytes)
-        try JSONEncoder().encode(Configuration(limitBytes: limitBytes)).write(to: configURL, options: .atomic)
-        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: configURL.path)
+        if needsConfigWrite {
+            try JSONEncoder().encode(Configuration(limitBytes: limitBytes)).write(to: configURL, options: .atomic)
+            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: configURL.path)
+        }
         loaded = true
     }
     private func insert(_ data: Data, key: String, kind: MediaCacheKind) throws {

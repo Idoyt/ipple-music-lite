@@ -4,9 +4,11 @@ import SwiftUI
 struct PlaybackQualityControl: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let player: PlaybackController
+    var trackIdentity = ""
     var isActive = true
     var onVisibilityChange: (Bool) -> Void = { _ in }
     @State private var isPresented = false
+    @State private var glassMounted = false
     @State private var expansion: CGFloat = 0
     @State private var visibilityRevision = 0
     @State private var availability: [PlaybackQuality: Bool] = [:]
@@ -45,34 +47,38 @@ struct PlaybackQualityControl: View {
             }
         }
         .background(alignment: .trailing) {
-            Color.clear.frame(width: 32 + leadingWidth * expansion, height: 36)
-                .modifier(PlaybackInlineControlGlass())
-                .opacity(expansion)
-                .frame(width: 32, alignment: .trailing)
-                .allowsHitTesting(false)
+            if glassMounted {
+                Color.clear.frame(width: 32 + leadingWidth * expansion, height: 36)
+                    .modifier(PlaybackInlineControlGlass())
+                    .opacity(expansion)
+                    .frame(width: 32, alignment: .trailing)
+                    .allowsHitTesting(false)
+            }
         }
         .overlay(alignment: .trailing) {
-            PlaybackQualitySegments(
-                titles: qualities.map(\.shortTitle), selected: selectedIndex, enabled: enabled,
-                help: qualities.map { quality in
-                    switch availability[quality] {
-                    case true: quality.title
-                    case false: "这首歌暂不支持\(quality.shortTitle)或当前账号无播放权限"
-                    case nil: failure ?? "正在确认\(quality.shortTitle)是否可用"
+            if glassMounted {
+                PlaybackQualitySegments(
+                    titles: qualities.map(\.shortTitle), selected: selectedIndex, enabled: enabled,
+                    help: qualities.map { quality in
+                        switch availability[quality] {
+                        case true: quality.title
+                        case false: "这首歌暂不支持\(quality.shortTitle)或当前账号无播放权限"
+                        case nil: failure ?? "正在确认\(quality.shortTitle)是否可用"
+                        }
                     }
+                ) { index in
+                    guard qualities.indices.contains(index) else { return }
+                    select(qualities[index])
                 }
-            ) { index in
-                guard qualities.indices.contains(index) else { return }
-                select(qualities[index])
+                .padding(.horizontal, 8).frame(width: panelWidth, height: 36)
+                .modifier(PlaybackInlineControlReveal(progress: expansion, width: panelWidth))
+                .offset(x: -40)
+                .allowsHitTesting(isPresented)
+                .accessibilityHidden(!isPresented)
             }
-            .padding(.horizontal, 8).frame(width: panelWidth, height: 36)
-            .modifier(PlaybackInlineControlReveal(progress: expansion, width: panelWidth))
-            .offset(x: -40)
-            .allowsHitTesting(isPresented)
-            .accessibilityHidden(!isPresented)
         }
         .zIndex(isPresented ? 2 : 0)
-        .task(id: isPresented) {
+        .task(id: isPresented ? trackIdentity : nil) {
             guard isPresented else { return }
             failure = nil
             do {
@@ -85,6 +91,15 @@ struct PlaybackQualityControl: View {
                 failure = "暂时无法获取音质，请稍后重新打开。"
             }
         }
+        .onChange(of: trackIdentity) { _, _ in
+            selectionRevision = UUID()
+            selectionTask?.cancel()
+            selectionTask = nil
+            pendingQuality = nil
+            availability = [:]
+            failure = nil
+            setExpanded(false, animated: false)
+        }
         .onChange(of: isActive) { _, active in if !active { setExpanded(false, animated: false) } }
         .onDisappear {
             selectionRevision = UUID()
@@ -96,15 +111,34 @@ struct PlaybackQualityControl: View {
     }
 
     private func setExpanded(_ expanded: Bool, animated: Bool = true) {
-        guard expanded != isPresented || (!animated && expansion != 0) else { return }
+        guard expanded != isPresented || (!animated && (expansion != 0 || glassMounted)) else { return }
         visibilityRevision &+= 1
         let revision = visibilityRevision
         isPresented = expanded
         if expanded { onVisibilityChange(true) }
-        withAnimation(animated && !reduceMotion ? .easeInOut(duration: 0.22) : nil) {
+        guard animated && !reduceMotion else {
+            glassMounted = expanded
+            expansion = expanded ? 1 : 0
+            if !expanded { onVisibilityChange(false) }
+            return
+        }
+        if expanded && !glassMounted {
+            glassMounted = true
+            DispatchQueue.main.async {
+                guard revision == visibilityRevision, isPresented else { return }
+                withAnimation(.easeInOut(duration: 0.22)) {
+                    expansion = 1
+                }
+            }
+            return
+        }
+        withAnimation(.easeInOut(duration: 0.22)) {
             expansion = expanded ? 1 : 0
         } completion: {
-            if revision == visibilityRevision, !isPresented { onVisibilityChange(false) }
+            if revision == visibilityRevision, !isPresented {
+                glassMounted = false
+                onVisibilityChange(false)
+            }
         }
     }
 

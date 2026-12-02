@@ -4,7 +4,6 @@ import SwiftUI
 struct PlaybackFavoriteControl: View {
     @Environment(AppStore.self) private var store
     @Environment(\.workspaceIsActive) private var workspaceIsActive
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var compact = true
     var identifier = "compact-player"
     var detail: PlaybackDetailPresentation?
@@ -19,34 +18,16 @@ struct PlaybackFavoriteControl: View {
     private var isAdding: Bool {
         store.player.currentTrack.map { store.isAddingFavorite($0.id) } ?? false
     }
-    private var label: String { isAdding ? "正在收藏" : isFavorite ? "取消收藏" : "收藏歌曲" }
-
     var body: some View {
-        Button {
+        AnimatedFavoriteButton(
+            itemID: store.player.currentTrack?.id, subject: "歌曲", isFavorite: isFavorite,
+            pendingTarget: isUpdating ? isAdding : nil, isActive: detail?.isPresented ?? workspaceIsActive,
+            pointSize: compact ? 13 : 16, hitSize: CGSize(width: compact ? 28 : 26, height: 32),
+            usesWhiteOutline: !compact
+        ) {
             guard let track = store.player.currentTrack else { return }
             Task { await store.toggleFavorite(track) }
-        } label: {
-            Image(systemName: "heart")
-                .font(.system(size: compact ? 13 : 16))
-                .hidden()
-                .overlay {
-                    FavoriteAnimatedSymbol(
-                        pointSize: compact ? 13 : 16,
-                        state: FavoriteSymbolState(
-                            trackID: store.player.currentTrack?.id,
-                            isFavorite: isFavorite, isAdding: isAdding, isUpdating: isUpdating,
-                            isActive: detail?.isPresented ?? workspaceIsActive, reduceMotion: reduceMotion,
-                            usesWhiteOutline: !compact)
-                    )
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-                }
-            .frame(width: compact ? 28 : 26, height: 32)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain).disabled(store.player.currentTrack == nil || isUpdating)
-        .help(label).accessibilityLabel(label)
-        .accessibilityValue(isAdding ? "等待确认" : isFavorite ? "已收藏" : "未收藏")
         .accessibilityIdentifier(identifier + ".favorite")
     }
 }
@@ -59,6 +40,7 @@ struct PlaybackVolumeControl: View {
     var isActive = true
     var onVisibilityChange: (Bool) -> Void = { _ in }
     @State private var showingVolume = false
+    @State private var glassMounted = false
     @State private var expansion: CGFloat = 0
     @State private var visibilityRevision = 0
 
@@ -97,12 +79,14 @@ struct PlaybackVolumeControl: View {
             }
         }
         .background(alignment: .trailing) {
-            Color.clear
-                .frame(width: (compact ? 28 : 32) + 198 * expansion, height: 36)
-                .modifier(PlaybackInlineControlGlass())
-                .opacity(expansion)
-                .frame(width: compact ? 28 : 32, alignment: .trailing)
-                .allowsHitTesting(false)
+            if glassMounted {
+                Color.clear
+                    .frame(width: (compact ? 28 : 32) + 198 * expansion, height: 36)
+                    .modifier(PlaybackInlineControlGlass())
+                    .opacity(expansion)
+                    .frame(width: compact ? 28 : 32, alignment: .trailing)
+                    .allowsHitTesting(false)
+            }
         }
         .overlay(alignment: .trailing) {
             HStack(spacing: 10) {
@@ -126,16 +110,35 @@ struct PlaybackVolumeControl: View {
     }
 
     private func setExpanded(_ expanded: Bool, animated: Bool = true) {
-        guard expanded != showingVolume || (!animated && expansion != 0) else { return }
+        guard expanded != showingVolume || (!animated && (expansion != 0 || glassMounted)) else { return }
         // Hide covered controls before the first expansion frame; restore them only after closing.
         visibilityRevision &+= 1
         let revision = visibilityRevision
         showingVolume = expanded
         if expanded { onVisibilityChange(true) }
-        withAnimation(animated && !reduceMotion ? .easeInOut(duration: 0.22) : nil) {
+        guard animated && !reduceMotion else {
+            glassMounted = expanded
+            expansion = expanded ? 1 : 0
+            if !expanded { onVisibilityChange(false) }
+            return
+        }
+        if expanded && !glassMounted {
+            glassMounted = true
+            DispatchQueue.main.async {
+                guard revision == visibilityRevision, showingVolume else { return }
+                withAnimation(.easeInOut(duration: 0.22)) {
+                    expansion = 1
+                }
+            }
+            return
+        }
+        withAnimation(.easeInOut(duration: 0.22)) {
             expansion = expanded ? 1 : 0
         } completion: {
-            if revision == visibilityRevision, !showingVolume { onVisibilityChange(false) }
+            if revision == visibilityRevision, !showingVolume {
+                glassMounted = false
+                onVisibilityChange(false)
+            }
         }
     }
 
@@ -178,7 +181,7 @@ struct PlaybackProgressView: View {
 
     private var position: Double {
         let active = detail?.isPresented ?? workspaceIsActive
-        let current = active ? store.player.position : detail?.standbyPosition ?? 0
+        let current = active ? store.player.progressDisplayPosition : detail?.standbyPosition ?? 0
         return min(max(editing ? seekPosition : current, 0), max(store.player.duration, 1))
     }
 
@@ -201,7 +204,7 @@ struct PlaybackProgressView: View {
                 onEditingChanged: { value in
                     if value {
                         seekingTrackID = player.currentTrack?.id
-                        seekPosition = player.position
+                        seekPosition = player.lyricPlaybackPosition()
                     }
                     editing = value
                     if !value, seekingTrackID == player.currentTrack?.id { player.seek(to: seekPosition) }

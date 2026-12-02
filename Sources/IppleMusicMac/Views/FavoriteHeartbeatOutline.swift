@@ -3,13 +3,18 @@ import QuartzCore
 import SwiftUI
 
 struct FavoriteSymbolState: Equatable {
-    var trackID: String?
+    var itemID: String?
     var isFavorite: Bool
     var isAdding: Bool
     var isUpdating: Bool
     var isActive: Bool
     var reduceMotion: Bool
     var usesWhiteOutline = false
+    var usesBlackOutline = false
+
+    var outlineColor: NSColor {
+        usesWhiteOutline ? .white : usesBlackOutline ? .black : .secondaryLabelColor
+    }
 }
 
 struct FavoriteAnimatedSymbol: NSViewRepresentable {
@@ -19,6 +24,9 @@ struct FavoriteAnimatedSymbol: NSViewRepresentable {
     func makeNSView(context: Context) -> FavoriteHeartbeatSurface { FavoriteHeartbeatSurface() }
     func updateNSView(_ view: FavoriteHeartbeatSurface, context: Context) {
         view.configure(pointSize: pointSize, state: state)
+    }
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: FavoriteHeartbeatSurface, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
     }
     static func dismantleNSView(_ view: FavoriteHeartbeatSurface, coordinator: ()) { view.stop() }
 }
@@ -107,16 +115,15 @@ final class FavoriteHeartbeatSurface: NSView {
             needsLayout = true
         }
         state = next
-        let sameTrack = previous?.trackID == next.trackID && next.trackID != nil
-        let animate = sameTrack && next.isActive && !next.reduceMotion && window != nil
+        let sameItem = previous?.itemID == next.itemID && next.itemID != nil
+        let animate = sameItem && next.isActive && !next.reduceMotion && window != nil
         let added = animate && previous?.isAdding == true && !next.isAdding && next.isFavorite
         let removed = animate && previous?.isFavorite == true && !next.isFavorite
             && (previous?.isUpdating == true || next.isUpdating)
-        if !sameTrack || !next.isActive || next.reduceMotion { stop() }
+        if !sameItem || !next.isActive || next.reduceMotion { stop() }
         if !next.isAdding { stopHeartbeat() }
         if !next.isUpdating || next.isAdding || !next.isFavorite { stopRemovalProgress() }
-        let outlineColor: NSColor = next.usesWhiteOutline ? .white : .secondaryLabelColor
-        base.backgroundColor = (next.isFavorite || next.isAdding ? Self.red : outlineColor).cgColor
+        base.backgroundColor = (next.isFavorite || next.isAdding ? Self.red : next.outlineColor).cgColor
         base.opacity = next.isAdding && !next.reduceMotion ? 0.35 : 1
         fill.opacity = next.isFavorite && !next.isAdding ? 1 : 0
         outline.opacity = next.isAdding && !next.reduceMotion ? 1 : 0
@@ -183,7 +190,7 @@ final class FavoriteHeartbeatSurface: NSView {
         super.viewDidChangeEffectiveAppearance()
         guard let state, !state.isFavorite, !state.isAdding else { return }
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            base.backgroundColor = (state.usesWhiteOutline ? NSColor.white : NSColor.secondaryLabelColor).cgColor
+            base.backgroundColor = state.outlineColor.cgColor
         }
     }
 

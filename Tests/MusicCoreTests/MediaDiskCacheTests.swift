@@ -186,11 +186,25 @@ final class MediaDiskCacheTests: XCTestCase {
         let cache = MediaDiskCache(directory: folder)
         await api.cacheAudioSegment(resource, cache: cache, namespace: ["song"], slot: .prefix, position: 0, duration: 200)
         let file = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).first { $0.pathExtension == "audio" })
+        let storedBytes = try Data(contentsOf: file)
+        XCTAssertEqual(Array(storedBytes.prefix(4)), [0x49, 0x50, 0x41, 0x43])
         let invalid = AudioCacheSegment(offset: -1, totalLength: 10, contentType: "audio/wav", validator: nil, data: Data([0]))
         try JSONEncoder().encode(invalid).write(to: file)
         let segments = try await cache.audioSegments(namespace: ["song"])
         XCTAssertTrue(segments.isEmpty)
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    func testLegacyBase64JSONAudioSegmentRemainsReadable() async throws {
+        let (api, resource) = try client()
+        let folder = try directory()
+        let cache = MediaDiskCache(directory: folder)
+        await api.cacheAudioSegment(resource, cache: cache, namespace: ["legacy-song"], slot: .prefix, position: 0, duration: 200)
+        let file = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).first { $0.pathExtension == "audio" })
+        let legacy = AudioCacheSegment(offset: 0, totalLength: 1000, contentType: "audio/mpeg", validator: "v1", data: Data(repeating: 7, count: 128))
+        try JSONEncoder().encode(legacy).write(to: file)
+        let segments = try await MediaDiskCache(directory: folder).audioSegments(namespace: ["legacy-song"])
+        XCTAssertEqual(segments, [legacy])
     }
 
     func testPrefixUsesAboutTwentySecondsAndPersistsWithoutRefetching() async throws {
@@ -341,5 +355,35 @@ final class MediaDiskCacheTests: XCTestCase {
         XCTAssertEqual(AudioLoader.fixture.lock.withLock { AudioLoader.fixture.requests.count }, count)
         let stats = try await cache.statistics()
         XCTAssertEqual(stats.usedBytes, 0)
+    }
+
+    func testTypedLyricsCacheAvoidsEmptyWritesAndReusesDiskEntries() async throws {
+        let root = try directory()
+        let cache = MediaDiskCache(directory: root)
+        let empty = SourceLyrics(trackID: "empty", text: "   \n", contentType: "application/x-lrc")
+        let emptyResult = try await cache.lyrics(namespace: ["server", "user", "empty"]) { empty }
+        XCTAssertEqual(emptyResult, empty)
+        let emptyStats = try await cache.statistics()
+        XCTAssertEqual(emptyStats.count, 0)
+
+        let expected = SourceLyrics(
+            trackID: "song",
+            text: "[00:01.00]Hello",
+            contentType: "application/x-lrc",
+            translation: "[00:01.00]你好",
+            lines: [
+                SourceLyricLine(
+                    text: "Hello", startMS: 1000, durationMS: 500,
+                    words: [SourceLyricWord(text: "Hello", startMS: 1000, durationMS: 500)])
+            ]
+        )
+        let first = try await cache.lyrics(namespace: ["server", "user", "song"]) { expected }
+        XCTAssertEqual(first, expected)
+        let reopened = MediaDiskCache(directory: root)
+        let cached = try await reopened.lyrics(namespace: ["server", "user", "song"]) {
+            XCTFail("cached lyrics reloaded")
+            return empty
+        }
+        XCTAssertEqual(cached, expected)
     }
 }

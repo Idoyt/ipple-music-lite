@@ -110,9 +110,8 @@ final class MenuBarPlaybackController: NSObject {
 
     private func refreshPresentation() {
         let player = store.player
-        // The direct AVPlayer clock is not observable. Keep the periodic-position dependency explicit.
-        _ = player.position
-        let position = player.lyricPlaybackPosition()
+        // Follow seeks and cue boundaries directly instead of waking on periodic slider ticks.
+        let position = player.lyricPresentationPosition
         let lyric = timeline.presentation(at: position, duration: player.duration)
         item.setWidth(store.settings.resolvedMenuBarWidth)
         item.configure(

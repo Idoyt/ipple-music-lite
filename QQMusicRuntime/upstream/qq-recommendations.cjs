@@ -26,6 +26,40 @@ async function read(axios, session, query, now = () => new Date()) {
     const offset = Number(query.offset || 0), limit = Number(query.limit || 20);
     if (!Number.isSafeInteger(offset) || offset < 0 || offset > 10000 || !Number.isSafeInteger(limit) || limit < 1 || limit > 50)
         throw new RecommendationFailure('invalid');
+    if (query.kind === 'personalized_playlists') {
+        const page = Number(query.page ?? 1);
+        if (offset !== 0 || !Number.isSafeInteger(page) || page < 1 || page > 50)
+            throw new RecommendationFailure('invalid');
+        const items = [], seen = new Set();
+        let cursor = page;
+        // Mixed feed pages can contain only videos/promotions. Skip a bounded number of these.
+        for (; cursor <= Math.min(50, page + 2); cursor++) {
+            const data = await rpc(axios, session, 'music.recommend.RecommendFeed', 'get_recommend_feed', {
+                direction: 0, page: cursor, v_cache: [], v_uniq: [], s_num: 0,
+            });
+            if (!Array.isArray(data.v_shelf)) throw new RecommendationFailure();
+            for (const shelf of data.v_shelf) {
+                for (const niche of Array.isArray(shelf?.v_niche) ? shelf.v_niche : []) {
+                    for (const card of Array.isArray(niche?.v_card) ? niche.v_card : []) {
+                        // Daily mixes, videos, radios and promotional links are not playlist recommendations.
+                        const id = String(card?.id ?? '');
+                        if (Number(card?.type) !== 500 || Number(card?.subtype) !== 0
+                            || !/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id))
+                            || typeof card.title !== 'string' || !card.title.trim() || seen.has(id)) continue;
+                        seen.add(id);
+                        items.push({ id, title: card.title.trim(), subtitle: typeof card.subtitle === 'string' ? card.subtitle : '',
+                            cover: typeof card.cover === 'string' ? card.cover : '' });
+                    }
+                }
+            }
+            if (items.length) break;
+        }
+        if (page === 1 && !items.length) throw new RecommendationFailure();
+        // This feed has no reliable total/end marker. This is a next-request cursor, not a total.
+        // The client also stops on duplicate-only pages; cap the session to bound its lifetime.
+        const nextPage = items.length && cursor < 50 ? cursor + 1 : null;
+        return { items: items.slice(0, limit), next_page: nextPage, has_more: nextPage !== null };
+    }
     if (query.kind === 'guess_like') {
         if (offset !== 0 || limit > 20) throw new RecommendationFailure('invalid');
         const items = [], seen = new Set();

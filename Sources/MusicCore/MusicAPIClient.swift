@@ -1,9 +1,43 @@
 import Foundation
 
+private final class AudioTransportPool: @unchecked Sendable {
+    private let lock = NSLock()
+    private var transports: [String: AudioRangeTransport] = [:]
+
+    func transport(for url: URL, protocolClasses: [AnyClass]?) -> AudioRangeTransport {
+        let scheme = url.scheme?.lowercased() ?? "https"
+        let host = url.host?.lowercased() ?? ""
+        let port = url.port ?? (scheme == "https" ? 443 : 80)
+        let key = "\(scheme)://\(host):\(port)"
+        return lock.withLock {
+            if let existing = transports[key] { return existing }
+            if transports.count >= 4 {
+                for transport in transports.values { transport.invalidate() }
+                transports.removeAll(keepingCapacity: true)
+            }
+            let created = AudioRangeTransport(origin: url, protocolClasses: protocolClasses)
+            transports[key] = created
+            return created
+        }
+    }
+
+    func invalidateAll() {
+        let active = lock.withLock {
+            let values = Array(transports.values)
+            transports.removeAll(keepingCapacity: true)
+            return values
+        }
+        for transport in active { transport.invalidate() }
+    }
+
+    deinit { invalidateAll() }
+}
+
 public actor MusicAPIClient {
     public nonisolated static let localOrigin = URL(string: "https://local.qqmusic.invalid")!
     private let localService: LocalQQMusicService?
     private let fixture: PlaybackFixtureTransport?
+    private let audioTransportPool = AudioTransportPool()
     private var generation = 0
 
     public init(localQQ configuration: LocalQQMusicConfiguration) {
@@ -16,7 +50,23 @@ public actor MusicAPIClient {
         fixture = try PlaybackFixtureTransport(origin: origin, configuration: configuration)
     }
 
-    public func invalidateRequests() { generation &+= 1 }
+    public func invalidateRequests() {
+        generation &+= 1
+        audioTransportPool.invalidateAll()
+    }
+
+    func cachedDiscovery(source: SourceConnection, mode: DiscoveryMode) async -> CachedDiscovery? {
+        let expected = generation
+        let cached = await localService?.discoveryPreview(source: source, mode: mode)
+        return expected == generation ? cached : nil
+    }
+
+    public func cachedQQCollection(source: SourceConnection, kind: QQLibraryKind, playlistID: String? = nil,
+                                   limit: Int = 50) async -> QQCollectionPreview? {
+        let expected = generation
+        let preview = await localService?.collectionPreview(source: source, kind: kind, playlistID: playlistID, limit: limit)
+        return expected == generation ? preview : nil
+    }
 
     public func restoreSession() async throws -> User? {
         let expected = generation
@@ -103,8 +153,7 @@ public actor MusicAPIClient {
         let allowed = fixture.map { Self.sameOrigin($0.origin, resource.url) } ?? Self.isQQAudioURL(resource.url)
         guard allowed else { throw MusicAPIError(status: 0, code: "UNSAFE_MEDIA_URL") }
         let expected = generation
-        let transport = AudioRangeTransport(origin: resource.url, protocolClasses: fixture?.protocolClasses)
-        defer { transport.invalidate() }
+        let transport = audioTransportPool.transport(for: resource.url, protocolClasses: fixture?.protocolClasses)
         let result = try await transport.fetch(resource, offset: offset, length: length)
         guard expected == generation else { throw CancellationError() }
         return result
