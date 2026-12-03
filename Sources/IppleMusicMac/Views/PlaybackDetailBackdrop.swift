@@ -1,47 +1,5 @@
 import AppKit
-import Observation
 import QuartzCore
-import SwiftUI
-
-@MainActor @Observable
-final class PlaybackBackdropMotion {
-    var isExpanded = false
-}
-
-struct PlaybackDetailBackdrop: View {
-    var artwork: PlaybackArtworkSnapshot?
-    var viewport: CGRect
-    var cover: CGRect
-    var motion: PlaybackBackdropMotion
-    var onAnimationEnd: (Bool) -> Void
-
-    var body: some View {
-        PlaybackBackdropSurface(
-            artwork: artwork, viewport: viewport, cover: cover, isExpanded: motion.isExpanded,
-            onAnimationEnd: onAnimationEnd)
-    }
-}
-
-private struct PlaybackBackdropSurface: NSViewRepresentable {
-    var artwork: PlaybackArtworkSnapshot?
-    var viewport: CGRect
-    var cover: CGRect
-    var isExpanded: Bool
-    var onAnimationEnd: (Bool) -> Void
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    func makeNSView(context: Context) -> NativePlaybackBackdrop { NativePlaybackBackdrop() }
-
-    func updateNSView(_ view: NativePlaybackBackdrop, context: Context) {
-        view.update(
-            artwork: artwork, viewport: viewport, cover: cover, expanded: isExpanded, reduceMotion: reduceMotion,
-            onAnimationEnd: onAnimationEnd)
-    }
-
-    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NativePlaybackBackdrop, context: Context) -> CGSize? {
-        proposal.replacingUnspecifiedDimensions()
-    }
-}
 
 final class NativePlaybackBackdrop: NSView {
     private let panel = CALayer()

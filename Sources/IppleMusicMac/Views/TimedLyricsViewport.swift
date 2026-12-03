@@ -1,9 +1,8 @@
 import AppKit
 import MusicCore
 import QuartzCore
-import SwiftUI
 
-struct TimedLyricsViewport: NSViewRepresentable {
+struct TimedLyricsViewport {
     let cues: [LyricCue]
     let activeRow: Int?
     let position: Double
@@ -16,24 +15,6 @@ struct TimedLyricsViewport: NSViewRepresentable {
     let onManualScroll: () -> Void
     let onSeek: (Double) -> Void
     var onBackgroundClick: (() -> Void)? = nil
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.colorScheme) private var colorScheme
-
-    func makeNSView(context: Context) -> TimedLyricScrollView { TimedLyricScrollView() }
-
-    func updateNSView(_ view: TimedLyricScrollView, context: Context) {
-        let appearance: NSAppearance.Name = colorScheme == .dark ? .darkAqua : .aqua
-        if view.appearance?.name != appearance { view.appearance = NSAppearance(named: appearance) }
-        view.configure(self, animated: !reduceMotion)
-    }
-
-    func sizeThatFits(_ proposal: ProposedViewSize, nsView: TimedLyricScrollView, context: Context) -> CGSize? {
-        proposal.replacingUnspecifiedDimensions()
-    }
-
-    static func dismantleNSView(_ view: TimedLyricScrollView, coordinator: ()) {
-        view.stopFollowingAnimation()
-    }
 }
 
 final class TimedLyricScrollView: NSScrollView {

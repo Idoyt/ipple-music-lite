@@ -1,6 +1,5 @@
 import AppKit
 import MusicCore
-import SwiftUI
 
 /// Dedicated macOS system sharing utility for tracks backed by `NSSharingServicePicker`,
 /// augmented with native menu items for clipboard copy and installed WeChat / QQ apps.
@@ -187,53 +186,4 @@ private final class SharePickerSession: NSObject, @preconcurrency NSSharingServi
     func sharingService(_ sharingService: NSSharingService, didFailToShareItems items: [Any], error: any Error) {
         onFinish(id)
     }
-}
-
-/// Reusable share trigger that anchors macOS's native `NSSharingServicePicker` to the button itself.
-struct TrackShareButton: View {
-    var payload: TrackSharePayload?
-    var identifier = "track.share"
-    var onNotice: (@MainActor (String) -> Void)? = nil
-    @State private var anchor = ShareAnchorBox()
-
-    var body: some View {
-        Button {
-            guard let payload, let view = anchor.view else { return }
-            TrackShareService.presentPicker(for: payload, from: view, onNotice: onNotice)
-        } label: {
-            Image(systemName: "square.and.arrow.up")
-                .frame(width: 32, height: 32)
-                .contentShape(Rectangle())
-        }
-        .background {
-            ShareAnchorRepresentable(anchor: anchor)
-        }
-        .help("分享歌曲")
-        .accessibilityLabel("分享歌曲")
-        .accessibilityIdentifier(identifier)
-        .disabled(payload == nil)
-    }
-}
-
-@MainActor
-private final class ShareAnchorBox {
-    weak var view: NSView?
-}
-
-private struct ShareAnchorRepresentable: NSViewRepresentable {
-    let anchor: ShareAnchorBox
-
-    func makeNSView(context: Context) -> ShareAnchorView {
-        let view = ShareAnchorView()
-        anchor.view = view
-        return view
-    }
-
-    func updateNSView(_ view: ShareAnchorView, context: Context) {
-        anchor.view = view
-    }
-}
-
-private final class ShareAnchorView: NSView {
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }

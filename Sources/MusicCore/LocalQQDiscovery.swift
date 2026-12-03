@@ -35,8 +35,13 @@ extension LocalQQMusicService {
         case "personalized_playlists":
             let page = Int(parameters["page"] ?? "1") ?? 0
             guard (1...50).contains(page), offset == 0 else { throw failure(400, "INVALID_INPUT") }
+            let minItems = min(
+                limit,
+                page == 1 ? DiscoveryMode.personalizedInitialMinimum : DiscoveryMode.personalizedLoadMoreMinimum)
+            let maxSpan = page == 1
+                ? DiscoveryMode.personalizedInitialMaxPageSpan : DiscoveryMode.personalizedLoadMoreMaxPageSpan
             let response = try await qq("ipple/qq/recommendations", query: [
-                "kind": mode, "page": String(page), "limit": String(limit),
+                "kind": mode, "page": String(page), "limit": String(limit), "min_items": String(minItems),
             ])
             try checkSession()
             var seen = Set<String>()
@@ -51,7 +56,7 @@ extension LocalQQMusicService {
             result.hasMore = response["has_more"].flag
             result.nextPage = result.hasMore ? Int(response["next_page"].integer) : nil
             guard result.playlists.count <= limit, page > 1 || !result.playlists.isEmpty,
-                  !result.hasMore || (page + 1...min(51, page + 3)).contains(result.nextPage ?? 0) && page < 50 else {
+                  !result.hasMore || (page + 1...min(50, page + maxSpan)).contains(result.nextPage ?? 0) && page < 50 else {
                 throw failure(502, "SOURCE_UNAVAILABLE")
             }
         case "guess_like", "daily":

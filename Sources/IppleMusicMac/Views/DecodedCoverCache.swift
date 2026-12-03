@@ -1,18 +1,20 @@
 import Accelerate
 import AppKit
 import ImageIO
+import UniformTypeIdentifiers
+import os
 
 /// Immutable pixels shared by views and preloads. Presentation size belongs to the view,
 /// not to a shared, mutable NSImage with its own drawing caches.
-@MainActor
-final class DecodedCoverBitmap {
+final class DecodedCoverBitmap: @unchecked Sendable {
     let cgImage: CGImage
     init(_ cgImage: CGImage) { self.cgImage = cgImage }
 }
 
-/// Views and the small playback preloader own the pixels. This index only shares those live images.
-@MainActor
-final class DecodedCoverCache {
+/// Thread-safe decoded cover cache backed by `OSAllocatedUnfairLock`.
+/// Synchronous RAM lookups take ~30ns on any thread (including Main Thread), while disk reads,
+/// network fetches, decoding, prefetching, and cache writes run 100% off `@MainActor`.
+final class DecodedCoverCache: @unchecked Sendable {
     enum DecodeTiming: Hashable, Sendable {
         case onDisplay
         case immediate
@@ -44,106 +46,146 @@ final class DecodedCoverCache {
         }
     }
 
-    @MainActor private final class Result {
-        let image: DecodedCoverBitmap
-        init(_ image: DecodedCoverBitmap) { self.image = image }
-    }
-
-    /// Cancellation marks demand immediately, even before the main actor can remove the request.
+    /// Cancellation marks demand immediately, even before the request map is updated.
     private final class Demand: @unchecked Sendable {
-        private let lock = NSLock()
-        private var consumers: Set<UUID> = []
-        var isNeeded: Bool { lock.withLock { !consumers.isEmpty } }
-        func add(_ id: UUID) { _ = lock.withLock { consumers.insert(id) } }
+        private let lock = OSAllocatedUnfairLock<Set<UUID>>(initialState: [])
+        var isNeeded: Bool { lock.withLock { !$0.isEmpty } }
+        func add(_ id: UUID) { _ = lock.withLock { $0.insert(id) } }
         func addIfNeeded(_ id: UUID) -> Bool {
-            lock.withLock {
+            lock.withLock { consumers in
                 guard !consumers.isEmpty else { return false }
                 consumers.insert(id)
                 return true
             }
         }
-        func remove(_ id: UUID) { _ = lock.withLock { consumers.remove(id) } }
-        func clear() { lock.withLock { consumers.removeAll() } }
+        func remove(_ id: UUID) { _ = lock.withLock { $0.remove(id) } }
+        func clear() { lock.withLock { $0.removeAll() } }
     }
 
     private struct Request: Sendable {
         let id = UUID()
         let demand: Demand
-        let task: Task<Result?, Never>
+        let task: Task<DecodedCoverBitmap?, Never>
     }
 
-    static let shared = DecodedCoverCache(strongRetentionLimit: 96)
+    private struct State: @unchecked Sendable {
+        var images: [Key: Entry] = [:]
+        var retainedMedium: [Key: (image: DecodedCoverBitmap, used: UInt64)] = [:]
+        var retainedThumbnails: [Key: (image: DecodedCoverBitmap, used: UInt64)] = [:]
+        var requests: [Key: Request] = [:]
+        var useCounter: UInt64 = 0
+    }
+
+    static let shared = DecodedCoverCache(strongRetentionLimit: 96, thumbnailRetentionLimit: 1024)
     private let entryLimit: Int
     private let strongRetentionLimit: Int
-    private var images: [Key: Entry] = [:]
-    private var retainedOrder: [Key] = []
-    private var retainedImages: [Key: DecodedCoverBitmap] = [:]
-    private var requests: [Key: Request] = [:]
-    private var useCounter: UInt64 = 0
+    private let thumbnailRetentionLimit: Int
+    private let state = OSAllocatedUnfairLock<State>(initialState: State())
 
-    init(entryLimit: Int = 1_024, strongRetentionLimit: Int = 0) {
+    init(entryLimit: Int = 1_024, strongRetentionLimit: Int = 0, thumbnailRetentionLimit: Int? = nil) {
         self.entryLimit = max(1, entryLimit)
         self.strongRetentionLimit = max(0, strongRetentionLimit)
+        self.thumbnailRetentionLimit = max(0, thumbnailRetentionLimit ?? strongRetentionLimit)
     }
-    var indexedImageCount: Int { images.count }
+
+    var indexedImageCount: Int { state.withLock { $0.images.count } }
 
     func cachedImage(
         for identity: Identity, maximumPixelSize: Int, timing: DecodeTiming = .immediate
     ) -> DecodedCoverBitmap? {
         let pixels = min(640, max(1, maximumPixelSize))
         let key = Key(identity: identity, pixels: pixels, blurred: false, timing: timing)
-        if let retained = retainedImages[key] {
-            touchRetained(key, image: retained)
-            return retained
+        return state.withLock { s in
+            if let hit = lookupRetained(key, in: &s) {
+                return hit
+            }
+            if let entry = s.images[key], let image = entry.image {
+                s.useCounter &+= 1
+                entry.used = s.useCounter
+                retainIfEligible(key, image: image, in: &s)
+                return image
+            }
+            return nil
         }
-        if let entry = images[key], let image = entry.image {
-            useCounter &+= 1
-            entry.used = useCounter
-            retainIfEligible(key, image: image)
-            return image
-        }
-        return nil
     }
 
     func image(
         for identity: Identity, maximumPixelSize: Int, timing: DecodeTiming = .immediate,
-        load: @escaping @MainActor () async throws -> Data
+        highPriority: Bool = false,
+        loadPreScaled: (@Sendable () async -> Data?)? = nil,
+        storePreScaled: (@Sendable (Data) async -> Void)? = nil,
+        load: @escaping @Sendable () async throws -> Data
     ) async -> DecodedCoverBitmap? {
         // Keep list thumbnails separate from the 640 px covers used by the two animated players.
         let pixels = min(640, max(1, maximumPixelSize))
+        let priority: TaskPriority = highPriority ? .userInitiated : .utility
         return await sharedImage(
-            for: Key(identity: identity, pixels: pixels, blurred: false, timing: timing)
+            for: Key(identity: identity, pixels: pixels, blurred: false, timing: timing),
+            priority: priority
         ) {
             demand in
+            // Fast path: pre-scaled thumbnail already persisted in secondary disk cache (~2KB, ~8x faster decode).
+            if pixels <= 96, let loadPreScaled, let thumbData = await loadPreScaled(),
+               !Task.isCancelled, demand.isNeeded
+            {
+                let acquired = await DecodeLimiter.shared.acquire(highPriority: highPriority)
+                guard acquired else { return nil }
+                let decoded: CGImage?
+                if !Task.isCancelled && demand.isNeeded {
+                    decoded = autoreleasepool {
+                        demand.isNeeded
+                            ? decodedCoverDirect(thumbData, maximumPixelSize: pixels, timing: timing)
+                            : nil
+                    }
+                } else {
+                    decoded = nil
+                }
+                await DecodeLimiter.shared.release()
+                if !Task.isCancelled, demand.isNeeded, let decoded {
+                    return DecodedCoverBitmap(decoded)
+                }
+            }
+
             guard let data = try? await load(), !Task.isCancelled, demand.isNeeded else { return nil }
-            let acquired = await DecodeLimiter.shared.acquire()
+            let acquired = await DecodeLimiter.shared.acquire(highPriority: highPriority)
             guard acquired else { return nil }
             let decoded: CGImage?
             if !Task.isCancelled && demand.isNeeded {
-                decoded = await Task.detached(priority: Task.currentPriority) {
-                    autoreleasepool {
-                        demand.isNeeded ? decodedCoverThumbnail(data, maximumPixelSize: pixels, timing: timing) : nil
-                    }
-                }.value
+                decoded = autoreleasepool {
+                    demand.isNeeded ? decodedCoverThumbnail(data, maximumPixelSize: pixels, timing: timing) : nil
+                }
             } else {
                 decoded = nil
             }
             await DecodeLimiter.shared.release()
             guard !Task.isCancelled, demand.isNeeded, let decoded else { return nil }
+
+            // Off-critical-path: persist the pre-scaled thumbnail for future cold launches & large playlists.
+            if pixels <= 96, let storePreScaled {
+                Task.detached(priority: .background) {
+                    let encoded: Data? = autoreleasepool { encodedThumbnailData(decoded) }
+                    if let encoded {
+                        await storePreScaled(encoded)
+                    }
+                }
+            }
             return DecodedCoverBitmap(decoded)
         }
     }
 
     func blurredImage(for identity: Identity, original: DecodedCoverBitmap) async -> DecodedCoverBitmap? {
-        await sharedImage(for: Key(identity: identity, pixels: 256, blurred: true, timing: .immediate)) { demand in
+        await sharedImage(
+            for: Key(identity: identity, pixels: 256, blurred: true, timing: .immediate),
+            priority: Task.currentPriority
+        ) { demand in
             let sharp = original.cgImage
             let acquired = await DecodeLimiter.shared.acquire()
             guard acquired else { return nil }
             let decoded: CGImage?
             if !Task.isCancelled && demand.isNeeded {
-                decoded = await Task.detached(priority: Task.currentPriority) {
-                    autoreleasepool { demand.isNeeded ? fastBlurredCGImage(sharp, maxDimension: 256, kernelWidth: 27) : nil }
-                }.value
+                decoded = autoreleasepool {
+                    demand.isNeeded ? fastBlurredCGImage(sharp, maxDimension: 256, kernelWidth: 27) : nil
+                }
             } else {
                 decoded = nil
             }
@@ -154,99 +196,193 @@ final class DecodedCoverCache {
     }
 
     func reset() {
-        for request in requests.values {
+        let activeRequests: [Request] = state.withLock { s in
+            let reqs = Array(s.requests.values)
+            s.requests.removeAll()
+            s.images.removeAll()
+            s.retainedMedium.removeAll()
+            s.retainedThumbnails.removeAll()
+            return reqs
+        }
+        for request in activeRequests {
             request.demand.clear()
             request.task.cancel()
         }
-        requests.removeAll()
-        images.removeAll()
-        retainedOrder.removeAll()
-        retainedImages.removeAll()
     }
 
-    private func retainIfEligible(_ key: Key, image: DecodedCoverBitmap) {
-        guard strongRetentionLimit > 0, !key.blurred, key.pixels <= 360 else { return }
-        touchRetained(key, image: image)
-    }
-
-    private func touchRetained(_ key: Key, image: DecodedCoverBitmap) {
-        if retainedImages[key] != nil {
-            if let idx = retainedOrder.firstIndex(of: key) {
-                retainedOrder.remove(at: idx)
+    private func lookupRetained(_ key: Key, in s: inout State) -> DecodedCoverBitmap? {
+        if key.pixels <= 96 {
+            if let hit = s.retainedThumbnails[key] {
+                s.useCounter &+= 1
+                s.retainedThumbnails[key] = (hit.image, s.useCounter)
+                return hit.image
             }
-        }
-        retainedImages[key] = image
-        retainedOrder.append(key)
-        while retainedOrder.count > strongRetentionLimit {
-            let evicted = retainedOrder.removeFirst()
-            retainedImages.removeValue(forKey: evicted)
-        }
-    }
-
-    private func sharedImage(for key: Key, load: @escaping @MainActor (Demand) async -> DecodedCoverBitmap?) async
-        -> DecodedCoverBitmap?
-    {
-        guard !Task.isCancelled else { return nil }
-        useCounter &+= 1
-        if let retained = retainedImages[key] {
-            touchRetained(key, image: retained)
-            return retained
-        }
-        if let entry = images[key], let image = entry.image {
-            entry.used = useCounter
-            retainIfEligible(key, image: image)
-            return image
-        }
-        let consumer = UUID()
-        let request: Request
-        if let existing = requests[key], !existing.task.isCancelled, existing.demand.addIfNeeded(consumer) {
-            request = existing
-        } else {
-            requests[key]?.task.cancel()
-            let demand = Demand()
-            demand.add(consumer)
-            request = Request(
-                demand: demand,
-                task: Task {
-                    guard demand.isNeeded, !Task.isCancelled else { return nil }
-                    return await load(demand).map(Result.init)
-                })
-        }
-        requests[key] = request
-        let result = await withTaskCancellationHandler {
-            await request.task.value
-        } onCancel: { [weak self] in
-            request.demand.remove(consumer)
-            Task { @MainActor [weak self] in self?.cancelIfUnneeded(key, requestID: request.id) }
-        }
-        defer { request.demand.remove(consumer) }
-        if Task.isCancelled {
-            request.demand.remove(consumer)
-            cancelIfUnneeded(key, requestID: request.id)
             return nil
         }
-        if requests[key]?.id == request.id {
-            requests[key] = nil
-            if let image = result?.image, !request.task.isCancelled {
-                if images.count >= entryLimit {
-                    images = images.filter { $0.value.image != nil }
-                    if images.count >= entryLimit, let oldest = images.min(by: { $0.value.used < $1.value.used })?.key {
-                        images[oldest] = nil
-                    }
+        if let hit = s.retainedMedium[key] {
+            s.useCounter &+= 1
+            s.retainedMedium[key] = (hit.image, s.useCounter)
+            return hit.image
+        }
+        return nil
+    }
+
+    private func retainIfEligible(_ key: Key, image: DecodedCoverBitmap, in s: inout State) {
+        guard !key.blurred, key.pixels <= 360 else { return }
+        s.useCounter &+= 1
+        if key.pixels <= 96 {
+            guard thumbnailRetentionLimit > 0 else { return }
+            s.retainedThumbnails[key] = (image, s.useCounter)
+            if s.retainedThumbnails.count > thumbnailRetentionLimit + 64 {
+                let ordered = s.retainedThumbnails.sorted { $0.value.used < $1.value.used }
+                let dropCount = s.retainedThumbnails.count - thumbnailRetentionLimit
+                for entry in ordered.prefix(dropCount) {
+                    s.retainedThumbnails.removeValue(forKey: entry.key)
                 }
-                useCounter &+= 1
-                images[key] = Entry(image, used: useCounter)
-                retainIfEligible(key, image: image)
+            }
+        } else {
+            guard strongRetentionLimit > 0 else { return }
+            s.retainedMedium[key] = (image, s.useCounter)
+            if s.retainedMedium.count > strongRetentionLimit,
+               let oldest = s.retainedMedium.min(by: { $0.value.used < $1.value.used })?.key
+            {
+                s.retainedMedium.removeValue(forKey: oldest)
             }
         }
-        return request.task.isCancelled ? nil : result?.image
+    }
+
+    private func sharedImage(
+        for key: Key,
+        priority: TaskPriority,
+        load: @escaping @Sendable (Demand) async -> DecodedCoverBitmap?
+    ) async -> DecodedCoverBitmap? {
+        guard !Task.isCancelled else { return nil }
+        let consumer = UUID()
+        enum Lookup {
+            case hit(DecodedCoverBitmap)
+            case flight(Request, cancelledPrevious: Task<DecodedCoverBitmap?, Never>?)
+        }
+        let lookup: Lookup = state.withLock { s in
+            s.useCounter &+= 1
+            if let retained = lookupRetained(key, in: &s) {
+                return .hit(retained)
+            }
+            if let entry = s.images[key], let image = entry.image {
+                entry.used = s.useCounter
+                retainIfEligible(key, image: image, in: &s)
+                return .hit(image)
+            }
+            if let existing = s.requests[key], !existing.task.isCancelled, existing.demand.addIfNeeded(consumer) {
+                return .flight(existing, cancelledPrevious: nil)
+            }
+            let prev = s.requests[key]?.task
+            let demand = Demand()
+            demand.add(consumer)
+            let req = Request(
+                demand: demand,
+                task: Task.detached(priority: priority) {
+                    guard demand.isNeeded, !Task.isCancelled else { return nil }
+                    return await load(demand)
+                })
+            s.requests[key] = req
+            return .flight(req, cancelledPrevious: prev)
+        }
+        switch lookup {
+        case .hit(let image):
+            return image
+        case .flight(let request, let cancelledPrevious):
+            cancelledPrevious?.cancel()
+            let image = await withTaskCancellationHandler {
+                await request.task.value
+            } onCancel: { [weak self] in
+                request.demand.remove(consumer)
+                self?.cancelIfUnneeded(key, requestID: request.id)
+            }
+            defer { request.demand.remove(consumer) }
+            if Task.isCancelled {
+                request.demand.remove(consumer)
+                cancelIfUnneeded(key, requestID: request.id)
+                return nil
+            }
+            state.withLock { s in
+                if s.requests[key]?.id == request.id {
+                    s.requests[key] = nil
+                    if let image, !request.task.isCancelled {
+                        if s.images.count >= entryLimit {
+                            s.images = s.images.filter { $0.value.image != nil }
+                            if s.images.count >= entryLimit,
+                               let oldest = s.images.min(by: { $0.value.used < $1.value.used })?.key
+                            {
+                                s.images[oldest] = nil
+                            }
+                        }
+                        s.useCounter &+= 1
+                        s.images[key] = Entry(image, used: s.useCounter)
+                        retainIfEligible(key, image: image, in: &s)
+                    }
+                }
+            }
+            return request.task.isCancelled ? nil : image
+        }
     }
 
     private func cancelIfUnneeded(_ key: Key, requestID: UUID) {
-        guard let request = requests[key], request.id == requestID, !request.demand.isNeeded else { return }
-        requests[key] = nil
-        request.task.cancel()
+        let taskToCancel: Task<DecodedCoverBitmap?, Never>? = state.withLock { s in
+            guard let request = s.requests[key], request.id == requestID, !request.demand.isNeeded else { return nil }
+            s.requests[key] = nil
+            return request.task
+        }
+        taskToCancel?.cancel()
     }
+}
+
+private func decodedCoverDirect(
+    _ data: Data, maximumPixelSize: Int, timing: DecodedCoverCache.DecodeTiming
+) -> CGImage? {
+    guard
+        let source = CGImageSourceCreateWithData(
+            data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
+    else { return nil }
+    guard let raw = CGImageSourceCreateImageAtIndex(
+        source, 0,
+        [kCGImageSourceShouldCache: false] as CFDictionary)
+    else { return nil }
+    let maxSide = max(raw.width, raw.height)
+    guard maxSide > 0, maxSide <= maximumPixelSize + 4 else {
+        return decodedCoverThumbnail(data, maximumPixelSize: maximumPixelSize, timing: timing)
+    }
+    // Eagerly decode into a plain BGRA8888 bitmap off the main thread so CoreAnimation
+    // never invokes AppleJPEGReadPlugin::copyIOSurfaceImp during CA::Transaction::commit.
+    let w = raw.width
+    let h = raw.height
+    let bytesPerRow = ((w * 4) + 15) & ~15
+    let colorSpace = raw.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+    guard let ctx = CGContext(
+        data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: bytesPerRow,
+        space: colorSpace, bitmapInfo: bitmapInfo)
+    else { return raw }
+    ctx.draw(raw, in: CGRect(x: 0, y: 0, width: w, height: h))
+    return ctx.makeImage() ?? raw
+}
+
+private func encodedThumbnailData(_ image: CGImage) -> Data? {
+    let hasAlpha: Bool
+    switch image.alphaInfo {
+    case .none, .noneSkipFirst, .noneSkipLast:
+        hasAlpha = false
+    default:
+        hasAlpha = true
+    }
+    let uti = (hasAlpha ? UTType.png : UTType.jpeg).identifier as CFString
+    let out = NSMutableData()
+    guard let dest = CGImageDestinationCreateWithData(out, uti, 1, nil) else { return nil }
+    let opts: CFDictionary? = hasAlpha
+        ? nil
+        : ([kCGImageDestinationLossyCompressionQuality: 0.85] as CFDictionary)
+    CGImageDestinationAddImage(dest, image, opts)
+    guard CGImageDestinationFinalize(dest), out.length > 0 else { return nil }
+    return out as Data
 }
 
 private func decodedCoverThumbnail(
@@ -266,16 +402,17 @@ private func decodedCoverThumbnail(
         ] as CFDictionary)
 }
 
-/// Bounds concurrent ImageIO / vImage cover decodes so startup bursts don't saturate every CPU core.
+/// Bounds concurrent ImageIO / vImage cover decodes so startup bursts don't saturate every CPU core,
+/// while letting visible on-screen covers jump ahead of background prefetch tasks.
 private actor DecodeLimiter {
-    static let shared = DecodeLimiter(limit: 3)
+    static let shared = DecodeLimiter(limit: 4)
     private let limit: Int
     private var active = 0
-    private var waiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
+    private var waiters: [(id: UUID, highPriority: Bool, continuation: CheckedContinuation<Bool, Never>)] = []
 
     init(limit: Int) { self.limit = max(1, limit) }
 
-    func acquire() async -> Bool {
+    func acquire(highPriority: Bool = false) async -> Bool {
         if Task.isCancelled { return false }
         if active < limit {
             active += 1
@@ -289,8 +426,14 @@ private actor DecodeLimiter {
                 } else if active < limit {
                     active += 1
                     continuation.resume(returning: true)
+                } else if highPriority {
+                    if let firstLow = waiters.firstIndex(where: { !$0.highPriority }) {
+                        waiters.insert((id, true, continuation), at: firstLow)
+                    } else {
+                        waiters.append((id, true, continuation))
+                    }
                 } else {
-                    waiters.append((id, continuation))
+                    waiters.append((id, false, continuation))
                 }
             }
         } onCancel: {

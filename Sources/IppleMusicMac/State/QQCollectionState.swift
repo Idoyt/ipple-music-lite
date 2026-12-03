@@ -1,7 +1,7 @@
+import CoreGraphics
 import Foundation
 import MusicCore
 import Observation
-import SwiftUI
 
 enum FavoritesSection: String, CaseIterable {
     case songs = "歌曲"
@@ -40,7 +40,6 @@ final class QQCollectionState {
     var followRequest = UUID()
     let trackScroll = QQCollectionScrollState()
     let gridScroll = QQCollectionScrollState()
-    var gridPosition = ScrollPosition(edge: .top)
 
     @ObservationIgnored private let client: MusicAPIClient
     @ObservationIgnored private let sourceID: String

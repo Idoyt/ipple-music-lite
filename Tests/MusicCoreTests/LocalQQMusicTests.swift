@@ -17,6 +17,8 @@ private actor LocalQQFixture: QQMusicAPITransport {
     var likedPlaylist = false
     var offline = false
     private var homeTitle = "First list"
+    private var personalizedOverride: [Int: (ids: [String], nextPage: Int?)]?
+    func setPersonalizedPages(_ pages: [Int: (ids: [String], nextPage: Int?)]) { personalizedOverride = pages }
     func setHomeTitle(_ title: String) { homeTitle = title }
     private var heldPath: String?
     private var heldResponse: CheckedContinuation<Void, Never>?
@@ -116,6 +118,16 @@ private actor LocalQQFixture: QQMusicAPITransport {
         case "ipple/qq/library", "ipple/qq/recommendations":
             if request.query["kind"] == "personalized_playlists" {
                 let page = Int(request.query["page"] ?? "1") ?? 1
+                if let custom = personalizedOverride?[page] {
+                    return .object([
+                        "items": .array(custom.ids.map { .object([
+                            "id": .string($0), "title": .string("List \($0)"), "subtitle": .string("For you"),
+                            "cover": .string("https://qpic.y.qq.com/personal.jpg"),
+                        ]) }),
+                        "has_more": .bool(custom.nextPage != nil),
+                        "next_page": custom.nextPage.map { .integer(Int64($0)) } ?? .null,
+                    ])
+                }
                 let ids = page == 1 ? ["901", "902"] : page == 2 ? ["902", "903"] : ["901", "903"]
                 return .object(["items": .array(ids.map { .object([
                     "id": .string($0), "title": .string(homeTitle), "subtitle": .string("For you"),
@@ -377,12 +389,45 @@ final class LocalQQMusicTests: XCTestCase {
         XCTAssertEqual(pages, ["1", "2", "3"])
     }
 
+    func testPersonalizedPlaylistsInitialMinimumSixteenAndLoadMoreMinimumEight() async throws {
+        let root = try directory(), fixture = LocalQQFixture(), credentials = LocalQQTestCredentials()
+        let initialIDs = (1...18).map { String(1000 + $0) }
+        // First load-more batch has 8 items but 3 overlap with initial -> only 5 new (< 8),
+        // so RecommendationCache tops up with the next batch to deliver >= 8 new playlists.
+        let batch2IDs = ["1001", "1002", "1003"] + (19...23).map { String(1000 + $0) }
+        let batch3IDs = (24...31).map { String(1000 + $0) }
+        await fixture.setPersonalizedPages([
+            1: (ids: initialIDs, nextPage: 4),
+            4: (ids: batch2IDs, nextPage: 6),
+            6: (ids: batch3IDs, nextPage: 8),
+        ])
+        let api = client(root, fixture, credentials)
+        try await login(api)
+        let source = try await api.getSource(id: "qq")
+        let cache = RecommendationCache()
+        func shown() -> SourceDiscovery? { cache.displayedPage(sourceID: "qq", scope: "a", mode: .personalizedPlaylists) }
+
+        try await cache.refreshHome(client: api, source: source, scope: "a", mode: .personalizedPlaylists)
+        XCTAssertEqual(shown()?.playlists.count, 18)
+        XCTAssertEqual(shown()?.nextPage, 4)
+
+        try await cache.loadMorePlaylists(client: api, source: source, scope: "a")
+        // 18 initial + 5 new from page 4 + 8 new from page 6 = 31 (added 13 >= 8)
+        XCTAssertEqual(shown()?.playlists.count, 31)
+        XCTAssertEqual(shown()?.nextPage, 8)
+        XCTAssertEqual(shown()?.hasMore, true)
+
+        let reqs = await fixture.requests.filter { $0.query["kind"] == "personalized_playlists" }
+        XCTAssertEqual(reqs.map { $0.query["page"] }, ["1", "4", "6"])
+        XCTAssertEqual(reqs.map { $0.query["min_items"] }, ["16", "8", "8"])
+    }
+
     func testPersonalizedSilentRefreshAndBatchChangeKeepContentOnFailure() async throws {
         let root = try directory(), fixture = LocalQQFixture(), credentials = LocalQQTestCredentials()
         let api = client(root, fixture, credentials)
         try await login(api)
         let source = try await api.getSource(id: "qq")
-        _ = try await api.discoverSource(id: "qq", mode: .personalizedPlaylists, limit: 12)
+        _ = try await api.discoverSource(id: "qq", mode: .personalizedPlaylists, limit: 24)
         var now = Date().addingTimeInterval(600)
         let cache = RecommendationCache(now: { now })
         func shown() -> SourceDiscovery? { cache.displayedPage(sourceID: "qq", scope: "a", mode: .personalizedPlaylists) }

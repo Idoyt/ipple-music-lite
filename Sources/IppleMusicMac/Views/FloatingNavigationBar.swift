@@ -1,5 +1,4 @@
 import AppKit
-import SwiftUI
 
 enum MainTab: String, CaseIterable {
     case recommendations = "发现"
@@ -21,151 +20,10 @@ enum MainTab: String, CaseIterable {
     }
 }
 
-struct FloatingNavigationBar: View {
-    @Binding var selection: MainTab
-    var artwork: PlaybackArtworkSnapshot?
-    var onArtworkFrame: (CGRect) -> Void
-    var detailsExpanded: Bool
-    var onOpenDetails: () -> Void
-    @Environment(AppStore.self) private var store
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        HStack(spacing: 0) {
-            MainTabSegments(selection: $selection, reduceMotion: reduceMotion)
-                .modifier(NavigationTabControlSize())
-                .scaleEffect(MainTabSegments.visualScale)
-                .frame(width: MainTabSegments.layoutWidth, height: MainTabSegments.layoutHeight)
-            if store.player.currentTrack != nil {
-                Divider().frame(height: 28).padding(.horizontal, 9)
-                    .accessibilityHidden(true)
-                CompactPlaybackControls(
-                    artwork: artwork, onArtworkFrame: onArtworkFrame, detailsExpanded: detailsExpanded,
-                    onOpenDetails: onOpenDetails
-                ).padding(.trailing, 7)
-                    .transition(.opacity)
-            }
-        }
-        .padding(5)
-        .modifier(NavigationGlass())
-        .animation(reduceMotion ? nil : .smooth(duration: 0.25), value: store.player.currentTrack != nil)
-    }
-}
-
-private struct NavigationTabControlSize: ViewModifier {
-    func body(content: Content) -> some View {
-        if #available(macOS 26.0, *) {
-            content.controlSize(.extraLarge)
-        } else {
-            content.controlSize(.large)
-        }
-    }
-}
-
-/// Native segmented tab bar matching Favorites' `TabView(.tabBarOnly)` Liquid Glass interaction
-/// while running indicator animations entirely in AppKit/CoreAnimation with zero SwiftUI layout churn.
-private struct MainTabSegments: NSViewRepresentable {
-    @Binding var selection: MainTab
-    var reduceMotion: Bool
-
-    private static let tabs = MainTab.allCases
-    // AppKit fixes extraLarge NSSegmentedControl's selection pill height at 28pt (within 36pt).
-    // Uniformly scaling by 1.45x enlarges the native Liquid Glass selection pill to 63.8 x 40.6pt
-    // so full-size icon + label sit with ~5.2pt top/bottom padding inside a concentric 56pt bar.
-    static let visualScale: CGFloat = 1.45
-    private static let segmentWidth: CGFloat = 44
-    private static let controlHeight: CGFloat = 36
-    private static let baseWidth: CGFloat = CGFloat(tabs.count) * segmentWidth + 18
-    // Trim 3pt per side of invisible hidden-track padding so the 40.6pt selection pill sits
-    // concentrically inside FloatingNavigationBar's 56pt outer glass capsule (~7.7pt all around).
-    static let layoutWidth: CGFloat = (baseWidth * visualScale - 6).rounded()
-    static let layoutHeight: CGFloat = (controlHeight * visualScale - 6).rounded()
-
-    func makeCoordinator() -> Coordinator { Coordinator() }
-
-    func makeNSView(context: Context) -> TracklessTabSegmentedControl {
-        let images = Self.tabs.map(MainTabArtwork.image(for:))
-        let view = TracklessTabSegmentedControl(
-            images: images, trackingMode: .selectOne,
-            target: context.coordinator, action: #selector(Coordinator.select(_:)))
-        // Match Favorites' TabView(.tabBarOnly): bordered=true + role=.tabs + extraLarge is required
-        // on macOS 27 to activate AppKit's Liquid Glass segmented tab renderer (AppKitSegmentedControl)
-        // with press-drag elastic lens, refraction highlight, and automatic Light/Dark adaptation.
-        view.segmentStyle = .automatic
-        view.segmentDistribution = .fillEqually
-        #if canImport(AppKit, _version: 2775)
-        if #available(macOS 27.0, *) {
-            view.role = .tabs
-        }
-        #endif
-        if #available(macOS 26.0, *) {
-            view.controlSize = .extraLarge
-        } else {
-            view.controlSize = .large
-        }
-        view.selectedSegment = Self.tabs.firstIndex(of: selection) ?? 0
-        for (index, tab) in Self.tabs.enumerated() {
-            view.setWidth(Self.segmentWidth, forSegment: index)
-            view.setImageScaling(.scaleNone, forSegment: index)
-            view.setToolTip(tab.rawValue, forSegment: index)
-        }
-        view.setAccessibilityLabel("导航")
-        view.setAccessibilityIdentifier("nav.tabs")
-        return view
-    }
-
-    func updateNSView(_ view: TracklessTabSegmentedControl, context: Context) {
-        let size: NSControl.ControlSize
-        if #available(macOS 26.0, *) { size = .extraLarge } else { size = .large }
-        if view.controlSize != size { view.controlSize = size }
-        let animation: Animation? = reduceMotion ? nil : .smooth(duration: 0.25)
-        context.coordinator.onSelection = { tab in
-            guard selection != tab else { return }
-            withAnimation(animation) { selection = tab }
-        }
-        let targetIndex = Self.tabs.firstIndex(of: selection) ?? 0
-        // Reassigning selectedSegment while a click is pending or on unrelated updates interrupts
-        // AppKit's main-thread Liquid Glass tab indicator & icon animation.
-        if context.coordinator.pendingTab == nil, view.selectedSegment != targetIndex {
-            view.selectedSegment = targetIndex
-        }
-        if !view.isTrackObserved {
-            view.attachAndSuppressTrack()
-        }
-    }
-
-    func sizeThatFits(_ proposal: ProposedViewSize, nsView: TracklessTabSegmentedControl, context: Context) -> CGSize? {
-        CGSize(width: Self.baseWidth, height: Self.controlHeight)
-    }
-
-    @MainActor final class Coordinator: NSObject {
-        var onSelection: ((MainTab) -> Void)?
-        var pendingTab: MainTab?
-        private var pendingSelection: DispatchWorkItem?
-
-        @objc func select(_ sender: NSSegmentedControl) {
-            let index = sender.selectedSegment
-            guard MainTabSegments.tabs.indices.contains(index) else { return }
-            let tab = MainTabSegments.tabs[index]
-            // Yield one display frame (~16ms) so CoreAnimation commits Frame 0 of the Liquid Glass
-            // capsule spring animation to WindowServer before SwiftUI updates the target page.
-            pendingSelection?.cancel()
-            pendingTab = tab
-            let work = DispatchWorkItem { [weak self] in
-                self?.pendingSelection = nil
-                self?.pendingTab = nil
-                self?.onSelection?(tab)
-            }
-            pendingSelection = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(16), execute: work)
-        }
-    }
-}
-
 /// Keeps `NSSegmentedControl`'s macOS 27 Liquid Glass sliding/elastic lens while hiding the
 /// standalone track layers (both leaf gray tracks and nested `SDFLayer` glass tracks) so the
 /// enclosing `FloatingNavigationBar` glass capsule serves as the single shared background.
-private final class TracklessTabSegmentedControl: NSSegmentedControl {
+final class TracklessTabSegmentedControl: NSSegmentedControl {
     private var sublayersObservation: NSKeyValueObservation?
     private weak var observedHostLayer: CALayer?
     private var layerObservations: [ObjectIdentifier: [NSKeyValueObservation]] = [:]
@@ -282,7 +140,7 @@ private final class TracklessTabSegmentedControl: NSSegmentedControl {
 /// Caches the 3 stacked icon+label template images once so NSSegmentedControl can tint, refract,
 /// and animate them natively across Light/Dark Mode without re-rendering per frame.
 @MainActor
-private enum MainTabArtwork {
+enum MainTabArtwork {
     private static var cache: [MainTab: NSImage] = [:]
 
     static func image(for tab: MainTab) -> NSImage {
@@ -357,17 +215,5 @@ private enum MainTabArtwork {
         image.accessibilityDescription = tab.rawValue
         cache[tab] = image
         return image
-    }
-}
-
-private struct NavigationGlass: ViewModifier {
-    func body(content: Content) -> some View {
-        if #available(macOS 26.0, *) {
-            content.glassEffect(.regular, in: Capsule())
-        } else {
-            content.background(.ultraThinMaterial, in: Capsule())
-                .overlay(Capsule().stroke(.white.opacity(0.35), lineWidth: 0.5))
-                .shadow(color: .black.opacity(0.10), radius: 18, y: 8)
-        }
     }
 }

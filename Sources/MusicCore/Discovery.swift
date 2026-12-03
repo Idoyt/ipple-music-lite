@@ -6,9 +6,15 @@ public enum DiscoveryMode: String, Sendable {
     case daily
     case personalizedPlaylists = "personalized_playlists"
 
+    static let personalizedInitialMinimum = 16
+    static let personalizedLoadMoreMinimum = 8
+    static let personalizedInitialMaxPageSpan = 8
+    static let personalizedLoadMoreMaxPageSpan = 6
+
     var homeLimit: Int? {
         switch self {
-        case .recommendations, .personalizedPlaylists: 12
+        case .recommendations: 12
+        case .personalizedPlaylists: 24
         case .guessLike, .daily: 3
         case .hotwords: 20
         default: nil
@@ -62,7 +68,7 @@ extension SourceDiscovery {
         case .personalizedPlaylists:
             return sessionVersion == version && !playlists.isEmpty && playlists.count <= limit
                 && Set(playlists.map(\.id)).count == playlists.count
-                && (hasMore ? (2...4).contains(nextPage ?? 0) : nextPage == nil)
+                && (hasMore ? (2...(1 + DiscoveryMode.personalizedInitialMaxPageSpan)).contains(nextPage ?? 0) : nextPage == nil)
         case .hotwords:
             return !hotwords.isEmpty
         case .guessLike, .daily:

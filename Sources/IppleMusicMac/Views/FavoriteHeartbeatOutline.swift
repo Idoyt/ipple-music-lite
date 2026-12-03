@@ -1,6 +1,5 @@
 import AppKit
 import QuartzCore
-import SwiftUI
 
 struct FavoriteSymbolState: Equatable {
     var itemID: String?
@@ -15,20 +14,6 @@ struct FavoriteSymbolState: Equatable {
     var outlineColor: NSColor {
         usesWhiteOutline ? .white : usesBlackOutline ? .black : .secondaryLabelColor
     }
-}
-
-struct FavoriteAnimatedSymbol: NSViewRepresentable {
-    var pointSize: CGFloat
-    var state: FavoriteSymbolState
-
-    func makeNSView(context: Context) -> FavoriteHeartbeatSurface { FavoriteHeartbeatSurface() }
-    func updateNSView(_ view: FavoriteHeartbeatSurface, context: Context) {
-        view.configure(pointSize: pointSize, state: state)
-    }
-    func sizeThatFits(_ proposal: ProposedViewSize, nsView: FavoriteHeartbeatSurface, context: Context) -> CGSize? {
-        proposal.replacingUnspecifiedDimensions()
-    }
-    static func dismantleNSView(_ view: FavoriteHeartbeatSurface, coordinator: ()) { view.stop() }
 }
 
 /// SF Symbols supply both silhouettes. Core Animation owns the motion, with no per-frame

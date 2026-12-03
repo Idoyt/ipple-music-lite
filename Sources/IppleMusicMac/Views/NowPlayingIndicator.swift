@@ -1,31 +1,4 @@
 import AppKit
-import SwiftUI
-
-struct NowPlayingIndicator: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.workspaceIsActive) private var workspaceIsActive
-    var isPlaying: Bool
-    var color: Color = Color(nsColor: .controlAccentColor)
-
-    var body: some View {
-        NativePlayingSymbol(active: isPlaying && !reduceMotion && workspaceIsActive, tint: NSColor(color))
-            .frame(width: 17, height: 18)
-            .accessibilityLabel(isPlaying ? "正在播放" : "播放已暂停")
-            .accessibilityIdentifier("now-playing.indicator")
-    }
-}
-
-private struct NativePlayingSymbol: NSViewRepresentable {
-    var active: Bool
-    var tint: NSColor
-
-    func makeNSView(context: Context) -> NowPlayingSymbolView { NowPlayingSymbolView() }
-    func updateNSView(_ view: NowPlayingSymbolView, context: Context) { view.configure(active: active, tint: tint) }
-    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NowPlayingSymbolView, context: Context) -> CGSize? {
-        CGSize(width: 17, height: 18)
-    }
-    static func dismantleNSView(_ view: NowPlayingSymbolView, coordinator: ()) { view.stop() }
-}
 
 private final class PlayingSymbolVisibilityObservers: @unchecked Sendable {
     var tokens: [NSObjectProtocol] = []

@@ -1,9 +1,4 @@
-import SwiftUI
-
-extension EnvironmentValues {
-    // Only the first items near the toolbar need clearance. The page itself fills the window.
-    @Entry var windowToolbarClearance: CGFloat = 0
-}
+import CoreGraphics
 
 enum WindowControlMetrics {
     // Match the glass capsule height of the native Favorites toolbar action group.

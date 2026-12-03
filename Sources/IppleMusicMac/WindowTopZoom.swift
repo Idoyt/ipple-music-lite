@@ -1,5 +1,4 @@
 import AppKit
-import SwiftUI
 
 /// Save the actual frame, including its screen position, rather than entering a full-screen Space.
 struct WindowTopZoomState {
@@ -25,18 +24,7 @@ struct WindowTopZoomState {
 }
 
 /// Attached once per window, so changing pages does not reset its original frame.
-struct WindowTopZoom: NSViewRepresentable {
-    final class AttachmentView: NSView {
-        var onWindowChanged: ((NSWindow?) -> Void)?
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            onWindowChanged?(window)
-        }
-
-        override func hitTest(_ point: NSPoint) -> NSView? { nil }
-    }
-
+enum WindowTopZoom {
     @MainActor final class Coordinator {
         private weak var window: NSWindow?
         private var monitor: Any?
@@ -94,22 +82,5 @@ struct WindowTopZoom: NSViewRepresentable {
             suppressMouseUp = true
             return true
         }
-    }
-
-    func makeCoordinator() -> Coordinator { Coordinator() }
-
-    func makeNSView(context: Context) -> AttachmentView {
-        let view = AttachmentView()
-        view.onWindowChanged = { [weak coordinator = context.coordinator] window in coordinator?.attach(window) }
-        return view
-    }
-
-    func updateNSView(_ view: AttachmentView, context: Context) {
-        context.coordinator.attach(view.window)
-    }
-
-    static func dismantleNSView(_ view: AttachmentView, coordinator: Coordinator) {
-        view.onWindowChanged = nil
-        coordinator.stop()
     }
 }

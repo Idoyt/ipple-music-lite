@@ -28,16 +28,23 @@ async function read(axios, session, query, now = () => new Date()) {
         throw new RecommendationFailure('invalid');
     if (query.kind === 'personalized_playlists') {
         const page = Number(query.page ?? 1);
-        if (offset !== 0 || !Number.isSafeInteger(page) || page < 1 || page > 50)
+        const minItems = query.min_items === undefined ? 1 : Number(query.min_items);
+        if (offset !== 0 || !Number.isSafeInteger(page) || page < 1 || page > 50
+            || !Number.isSafeInteger(minItems) || minItems < 1 || minItems > limit)
             throw new RecommendationFailure('invalid');
+        const maxPages = minItems > 1 ? (page === 1 ? 8 : 6) : 3;
+        const endCursor = Math.min(50, page + maxPages - 1);
         const items = [], seen = new Set();
         let cursor = page;
-        // Mixed feed pages can contain only videos/promotions. Skip a bounded number of these.
-        for (; cursor <= Math.min(50, page + 2); cursor++) {
+        let emptyStreak = 0;
+        // Mixed feed pages can contain only videos/promotions or only a few playlists.
+        // Advance across a bounded number of upstream pages until minItems is reached or empty pages repeat.
+        for (; cursor <= endCursor; cursor++) {
             const data = await rpc(axios, session, 'music.recommend.RecommendFeed', 'get_recommend_feed', {
                 direction: 0, page: cursor, v_cache: [], v_uniq: [], s_num: 0,
             });
             if (!Array.isArray(data.v_shelf)) throw new RecommendationFailure();
+            const before = items.length;
             for (const shelf of data.v_shelf) {
                 for (const niche of Array.isArray(shelf?.v_niche) ? shelf.v_niche : []) {
                     for (const card of Array.isArray(niche?.v_card) ? niche.v_card : []) {
@@ -52,12 +59,19 @@ async function read(axios, session, query, now = () => new Date()) {
                     }
                 }
             }
-            if (items.length) break;
+            if (items.length === before) {
+                emptyStreak += 1;
+                if (emptyStreak >= 3) break;
+            } else {
+                emptyStreak = 0;
+            }
+            if (items.length >= minItems) break;
         }
+        const lastCursor = Math.min(cursor, endCursor);
         if (page === 1 && !items.length) throw new RecommendationFailure();
         // This feed has no reliable total/end marker. This is a next-request cursor, not a total.
         // The client also stops on duplicate-only pages; cap the session to bound its lifetime.
-        const nextPage = items.length && cursor < 50 ? cursor + 1 : null;
+        const nextPage = items.length && emptyStreak < 3 && lastCursor < 50 ? lastCursor + 1 : null;
         return { items: items.slice(0, limit), next_page: nextPage, has_more: nextPage !== null };
     }
     if (query.kind === 'guess_like') {

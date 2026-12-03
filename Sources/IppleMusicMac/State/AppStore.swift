@@ -42,6 +42,25 @@ final class AppStore {
     var history: [PlayHistoryRecord] = [] { didSet { historyDataRevision &+= 1 } }
     private var historyDataRevision = 0
     @ObservationIgnored private var historyPresentation: (revision: Int, source: String?, list: HistoryListData)?
+    @ObservationIgnored private var resolvedTrackCoverIDs: [String: String] = [:]
+
+    func knownCoverID(sourceID: String, trackID: String) -> String? {
+        resolvedTrackCoverIDs["\(sourceID)|\(trackID)"]
+    }
+
+    func rememberTrackCoverIDs(_ map: [String: String], sourceID: String) {
+        var changed = false
+        for (trackID, coverID) in map where !trackID.isEmpty && !coverID.isEmpty {
+            let key = "\(sourceID)|\(trackID)"
+            if resolvedTrackCoverIDs[key] != coverID {
+                resolvedTrackCoverIDs[key] = coverID
+                changed = true
+            }
+        }
+        if changed {
+            historyDataRevision &+= 1
+        }
+    }
 
     func historyList(sourceID: String?) -> HistoryListData {
         if let cached = historyPresentation, cached.revision == historyDataRevision, cached.source == sourceID {
@@ -117,6 +136,11 @@ final class AppStore {
             let binding = qqFavoriteBinding(track)
         else { return false }
         return qqFavoriteStates[qqFavoriteKey(binding)] == true
+    }
+    func isQQTrackFavorite(sourceID: String, trackID: String, defaultValue: Bool = false) -> Bool {
+        let version = sources.first { $0.id == sourceID }?.version ?? 0
+        let key = "\(sourceID):\(version):\(trackID)"
+        return qqFavoriteStates[key] ?? defaultValue
     }
     func isUpdatingFavorite(_ trackID: String) -> Bool { favoriteRequests.contains(trackID) }
     func isAddingFavorite(_ trackID: String) -> Bool { favoriteAdditions.contains(trackID) }
@@ -441,6 +465,8 @@ final class AppStore {
         for task in lyricTimelineTasks.values { task.cancel() }
         lyricTimelineTasks.removeAll()
         lyricTimelines.removeAll()
+        resolvedTrackCoverIDs.removeAll()
+        historyPresentation = nil
         authenticationTask?.cancel()
         authenticationTask = nil
         authenticationID = nil

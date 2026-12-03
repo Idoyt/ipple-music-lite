@@ -1,22 +1,5 @@
 import AppKit
 import QuartzCore
-import SwiftUI
-
-struct PlaybackToggleSymbol: NSViewRepresentable {
-    var isPlaying: Bool
-    var pointSize: CGFloat
-    var animate: Bool
-    var isActive = true
-
-    func makeNSView(context: Context) -> PlaybackToggleSurface { PlaybackToggleSurface() }
-    func updateNSView(_ view: PlaybackToggleSurface, context: Context) {
-        view.update(isPlaying: isPlaying, pointSize: pointSize, animate: animate, isActive: isActive)
-    }
-    func sizeThatFits(_ proposal: ProposedViewSize, nsView: PlaybackToggleSurface, context: Context) -> CGSize? {
-        proposal.replacingUnspecifiedDimensions()
-    }
-    static func dismantleNSView(_ view: PlaybackToggleSurface, coordinator: ()) { view.stop() }
-}
 
 /// One persistent layer renders both the morph and its resting SF Symbol contour.
 /// There is no opacity crossfade or renderer handoff at either endpoint.

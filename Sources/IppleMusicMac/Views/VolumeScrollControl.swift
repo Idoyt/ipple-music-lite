@@ -1,33 +1,6 @@
 import AppKit
-import SwiftUI
 
 /// Observe the expanded volume control, leaving button clicks and slider dragging native.
-struct VolumeScrollControl: NSViewRepresentable {
-    var isEnabled: Bool
-    var expandedLeadingWidth: CGFloat
-    var onDismiss: () -> Void
-    var onAdjustment: (Double) -> Void
-
-    func makeNSView(context: Context) -> VolumeScrollAnchor { VolumeScrollAnchor() }
-
-    func updateNSView(_ view: VolumeScrollAnchor, context: Context) {
-        view.onAdjustment = onAdjustment
-        view.expandedLeadingWidth = expandedLeadingWidth
-        view.onDismiss = onDismiss
-        view.isEnabled = isEnabled
-    }
-
-    func sizeThatFits(_ proposal: ProposedViewSize, nsView: VolumeScrollAnchor, context: Context) -> CGSize? {
-        proposal.replacingUnspecifiedDimensions()
-    }
-
-    static func dismantleNSView(_ view: VolumeScrollAnchor, coordinator: ()) {
-        view.isEnabled = false
-        view.onAdjustment = nil
-        view.onDismiss = nil
-    }
-}
-
 final class VolumeScrollAnchor: NSView {
     var onAdjustment: ((Double) -> Void)?
     var onDismiss: (() -> Void)?

@@ -122,24 +122,41 @@ public final class RecommendationCache {
         let mode = DiscoveryMode.personalizedPlaylists
         let key = key(scope: scope, sourceID: source.id, mode: mode, limit: mode.homeLimit!)
         if let pending = requests[key] { _ = try await pending.task.value; return }
-        guard let previous = pages[key], previous.hasMore, let nextPage = previous.nextPage else { return }
+        guard let previous = pages[key], previous.hasMore, let startPage = previous.nextPage else { return }
         let id = UUID()
         let task = Task {
             defer { if requests[key]?.id == id { requests[key] = nil } }
-            let fresh = try await client.discoverSource(id: source.id, mode: mode, limit: previous.limit,
-                                                       allowsCachedFallback: false, page: nextPage)
-            try Task.checkCancellation()
-            guard fresh.sessionVersion == source.version, fresh.offset == (nextPage - 1) * previous.limit,
-                  fresh.limit == previous.limit, fresh.playlists.count <= previous.limit,
-                  !fresh.hasMore || (nextPage + 1...min(51, nextPage + 3)).contains(fresh.nextPage ?? 0) else {
-                throw MusicAPIError(status: 502, code: "SOURCE_UNAVAILABLE")
-            }
             var result = previous
             var seen = Set(previous.playlists.map(\.id))
-            let additions = fresh.playlists.filter { seen.insert($0.id).inserted }
-            result.playlists = Array((previous.playlists + additions).prefix(120))
-            result.hasMore = fresh.hasMore && !additions.isEmpty && result.playlists.count < 120
-            result.nextPage = result.hasMore ? fresh.nextPage : nil
+            var addedTotal = 0
+            var cursor = startPage
+            var lastHasMore = false
+            var nextCursor: Int? = nil
+            let targetAdd = DiscoveryMode.personalizedLoadMoreMinimum
+            let maxSpan = DiscoveryMode.personalizedLoadMoreMaxPageSpan
+            for _ in 0..<3 {
+                let fresh = try await client.discoverSource(id: source.id, mode: mode, limit: previous.limit,
+                                                           allowsCachedFallback: false, page: cursor)
+                try Task.checkCancellation()
+                guard fresh.sessionVersion == source.version, fresh.offset == (cursor - 1) * previous.limit,
+                      fresh.limit == previous.limit, fresh.playlists.count <= previous.limit,
+                      !fresh.hasMore || (cursor + 1...min(50, cursor + maxSpan)).contains(fresh.nextPage ?? 0) else {
+                    throw MusicAPIError(status: 502, code: "SOURCE_UNAVAILABLE")
+                }
+                let additions = fresh.playlists.filter { seen.insert($0.id).inserted }
+                result.playlists = Array((result.playlists + additions).prefix(120))
+                addedTotal += additions.count
+                lastHasMore = fresh.hasMore
+                nextCursor = fresh.nextPage
+                if additions.isEmpty || !fresh.hasMore || result.playlists.count >= 120
+                    || addedTotal >= targetAdd || fresh.playlists.count < targetAdd {
+                    break
+                }
+                guard let next = fresh.nextPage else { break }
+                cursor = next
+            }
+            result.hasMore = lastHasMore && addedTotal > 0 && result.playlists.count < 120
+            result.nextPage = result.hasMore ? nextCursor : nil
             if pages[key] != result { pages[key] = result }
             return result
         }

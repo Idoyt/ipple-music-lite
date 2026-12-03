@@ -161,3 +161,41 @@ test('personal feed skips video-only pages without treating them as the end', as
     assert.deepEqual(emptyCalls, [48, 49, 50]);
     assert.equal(empty.next_page, null);
 });
+
+test('personal feed accumulates multiple upstream pages to satisfy initial 16 and load-more 8 minimums', async () => {
+    const initialPages = [];
+    const initialAxios = { post: async (_, body) => {
+        const p = body.recommendation.param.page;
+        initialPages.push(p);
+        // 6 unique playlists per upstream page -> needs 3 pages (18 items >= 16)
+        const start = (p - 1) * 6 + 1;
+        const cards = Array.from({ length: 6 }, (_, i) => playlistCard(String(start + i)));
+        if (p > 1) cards.unshift(playlistCard('1')); // duplicate across pages should not inflate count
+        return feed(cards);
+    } };
+    const initial = await read(initialAxios, session, { kind: 'personalized_playlists', page: 1, limit: 24, min_items: 16 });
+    assert.deepEqual(initialPages, [1, 2, 3]);
+    assert.equal(initial.items.length, 18);
+    assert.equal(initial.next_page, 4);
+    assert.equal(initial.has_more, true);
+
+    const morePages = [];
+    const moreAxios = { post: async (_, body) => {
+        const p = body.recommendation.param.page;
+        morePages.push(p);
+        // 5 playlists per upstream page -> needs 2 pages (10 items >= 8)
+        const start = 100 + (p - 4) * 5;
+        return feed(Array.from({ length: 5 }, (_, i) => playlistCard(String(start + i))));
+    } };
+    const more = await read(moreAxios, session, { kind: 'personalized_playlists', page: 4, limit: 24, min_items: 8 });
+    assert.deepEqual(morePages, [4, 5]);
+    assert.equal(more.items.length, 10);
+    assert.equal(more.next_page, 6);
+    assert.equal(more.has_more, true);
+
+    for (const badMin of [0, -1, 25, 'oops']) {
+        await assert.rejects(
+            read(initialAxios, session, { kind: 'personalized_playlists', page: 1, limit: 24, min_items: String(badMin) }),
+            e => e.state === 'invalid');
+    }
+});

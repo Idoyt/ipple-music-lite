@@ -46,6 +46,7 @@ public actor MediaDiskCache {
     private var entries: [String: Entry] = [:]
     private var flights: [String: Flight] = [:]
     private var lyricFlights: [String: LyricFlight] = [:]
+    private var ownerKeyCache: [String: String] = [:]
     private var limitBytes = defaultBytes
     private var usedBytes: Int64 = 0
     private var loaded = false
@@ -83,8 +84,19 @@ public actor MediaDiskCache {
         cancelPending()
         for key in Array(entries.keys) { try remove(key) }
     }
+    private nonisolated static func hexString(_ digest: SHA256.Digest) -> String {
+        let hex: [UInt8] = Array("0123456789abcdef".utf8)
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(64)
+        for byte in digest {
+            bytes.append(hex[Int(byte >> 4)])
+            bytes.append(hex[Int(byte & 0x0F)])
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
     public nonisolated static func ownerKey(server: String, account: String) -> String {
-        SHA256.hash(data: Data((server + "\u{0}" + account).utf8)).map { String(format: "%02x", $0) }.joined()
+        hexString(SHA256.hash(data: Data((server + "\u{0}" + account).utf8)))
     }
 
     public func clear(owner: String) throws {
@@ -104,6 +116,25 @@ public actor MediaDiskCache {
         flights = [:]
         for value in lyricFlights.values { value.task.cancel() }
         lyricFlights = [:]
+    }
+
+    /// Fast read-only probe for an already-persisted entry (used by secondary thumbnail cache).
+    public func cachedData(kind: MediaCacheKind = .cover, namespace: [String]) -> Data? {
+        do { try load() } catch { return nil }
+        guard let key = try? key(kind, namespace) else { return nil }
+        return try? read(key, kind: kind)
+    }
+
+    /// Persists a derived asset (e.g., pre-scaled 76px cover thumbnail) if the cache epoch has not changed.
+    public func storeDerived(
+        _ data: Data, kind: MediaCacheKind = .cover, namespace: [String], expectedToken: Int
+    ) {
+        guard expectedToken == epoch.value, !data.isEmpty else { return }
+        do { try load() } catch { return }
+        guard expectedToken == epoch.value, limitBytes > 0 else { return }
+        guard kind == .cover ? Self.hasValidCoverHeader(data) : valid(data, kind: kind) else { return }
+        guard let key = try? key(kind, namespace), entries[key] == nil else { return }
+        try? insert(data, key: key, kind: kind)
     }
 
     public func data(
@@ -214,21 +245,35 @@ public actor MediaDiskCache {
     }
 
     private func read(_ key: String, kind: MediaCacheKind, validating: Bool = true) throws -> Data? {
-        guard entries[key] != nil else { return nil }
+        guard let existing = entries[key] else { return nil }
         guard let data = try? Data(contentsOf: file(key)), !data.isEmpty,
-            data.count <= (kind == .audio ? 48 : 16) * 1_024 * 1_024, !validating || valid(data, kind: kind) else {
+            data.count <= (kind == .audio ? 48 : 16) * 1_024 * 1_024,
+            !validating || (kind == .cover ? Self.hasValidCoverHeader(data) : valid(data, kind: kind))
+        else {
             try? remove(key)
             return nil
         }
-        entries[key]?.accessed = Date()
-        try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: file(key).path)
+        let now = Date()
+        entries[key]?.accessed = now
+        if now.timeIntervalSince(existing.accessed) >= 60 {
+            try? FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: file(key).path)
+        }
         return data
     }
+
+    private func cachedOwnerKey(server: String, account: String) -> String {
+        let lookup = server + "\u{0}" + account
+        if let cached = ownerKeyCache[lookup] { return cached }
+        let computed = Self.hexString(SHA256.hash(data: Data(lookup.utf8)))
+        ownerKeyCache[lookup] = computed
+        return computed
+    }
+
     private func key(_ kind: MediaCacheKind, _ namespace: [String]) throws -> String {
-        let digest = SHA256.hash(data: try JSONEncoder().encode(namespace)).map { String(format: "%02x", $0) }.joined()
+        let digest = Self.hexString(SHA256.hash(data: try JSONEncoder().encode(namespace)))
         let legacy = digest + "." + kind.rawValue
         guard namespace.count >= 2 else { return legacy }
-        let scoped = Self.ownerKey(server: namespace[0], account: namespace[1]) + "-" + legacy
+        let scoped = cachedOwnerKey(server: namespace[0], account: namespace[1]) + "-" + legacy
         if let entry = entries[legacy], entries[scoped] == nil {
             try FileManager.default.moveItem(at: file(legacy), to: file(scoped))
             entries[legacy] = nil
@@ -236,10 +281,34 @@ public actor MediaDiskCache {
         }
         return scoped
     }
-    private func file(_ key: String) -> URL { directory.appendingPathComponent(key) }
+    private func file(_ key: String) -> URL { directory.appendingPathComponent(key, isDirectory: false) }
     private func fileSize(_ url: URL) throws -> Int64 {
         let values = try url.resourceValues(forKeys: [.fileSizeKey, .totalFileAllocatedSizeKey])
         return Int64(max(values.fileSize ?? 0, values.totalFileAllocatedSize ?? 0))
+    }
+    private nonisolated static func hasValidCoverHeader(_ data: Data) -> Bool {
+        guard data.count >= 12 else { return false }
+        return data.withUnsafeBytes { raw -> Bool in
+            guard let b = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
+            // JPEG: FF D8 FF
+            if b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF { return true }
+            // PNG: 89 50 4E 47 0D 0A 1A 0A
+            if b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47
+                && b[4] == 0x0D && b[5] == 0x0A && b[6] == 0x1A && b[7] == 0x0A { return true }
+            // WebP: RIFF....WEBP
+            if b[0] == 0x52 && b[1] == 0x49 && b[2] == 0x46 && b[3] == 0x46
+                && b[8] == 0x57 && b[9] == 0x45 && b[10] == 0x42 && b[11] == 0x50 { return true }
+            // GIF87a / GIF89a
+            if b[0] == 0x47 && b[1] == 0x49 && b[2] == 0x46 && b[3] == 0x38
+                && (b[4] == 0x37 || b[4] == 0x39) && b[5] == 0x61 { return true }
+            // ISO BMFF (HEIC / AVIF): ....ftyp
+            if b[4] == 0x66 && b[5] == 0x74 && b[6] == 0x79 && b[7] == 0x70 { return true }
+            // BMP / TIFF
+            if (b[0] == 0x42 && b[1] == 0x4D)
+                || (b[0] == 0x49 && b[1] == 0x49 && b[2] == 0x2A && b[3] == 0x00)
+                || (b[0] == 0x4D && b[1] == 0x4D && b[2] == 0x00 && b[3] == 0x2A) { return true }
+            return false
+        }
     }
     private func valid(_ data: Data, kind: MediaCacheKind) -> Bool {
         guard !data.isEmpty, data.count <= (kind == .audio ? 48 : 16) * 1_024 * 1_024 else { return false }
